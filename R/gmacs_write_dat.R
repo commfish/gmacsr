@@ -16,8 +16,8 @@ gmacs_write_dat <- function(input, file = NULL, version = NULL){
   out <- matrix(nrow = 1e6)
   last <- 0 # location tracker
 
-  if(is.null(version)){version = "2.20.39"}
-  if(version %in% c("2.20.31", "2.20.32", "2.20.33", "2.20.34", "2.20.34a", "2.20.39")){
+  if(is.null(version)){version = "2.20.44"}
+  if(version %in% c("2.20.31", "2.20.32", "2.20.33", "2.20.34", "2.20.34a", "2.20.39", "2.20.44")){
 
     # version ----
     out[last + 1,] <- "##==============================================================="; last <- last + 1
