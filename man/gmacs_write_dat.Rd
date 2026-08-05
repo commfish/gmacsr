@@ -23,3 +23,6 @@ Write GMACS .dat file in R
 gmacs_write_dat(input, file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.dat")
 
 }
+\author{
+Claude AI
+}

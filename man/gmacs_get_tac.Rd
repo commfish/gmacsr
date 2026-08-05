@@ -9,9 +9,8 @@ gmacs_get_tac(
   file = NULL,
   model_name = NULL,
   version = NULL,
-  stock = c("AIGKC", "BBRKC", "BSTC"),
-  hs_pars = NULL,
-  bbrkc_lba = F
+  stock = NULL,
+  hs_pars = NULL
 )
 }
 \arguments{
@@ -23,17 +22,52 @@ gmacs_get_tac(
 
 \item{version}{NULL. Character string passed to gmacs_read_allout() denoting GMACS version, not needed if all.out is provided.}
 
-\item{stock}{name of stock to apply harvest strategy, currently only AIGKC}
+\item{stock}{name of stock to apply harvest strategy, currently only "AIGKC", "BSTC", "BSSC", "BBRKC".}
 
-\item{hs_pars}{list of harvest strategy parameters needed. For AIGKC example: list(max_ex = 0.15, avg_wt = 4.41, calc_wt = F)}
+\item{hs_pars}{list of harvest strategy parameters needed. Different inputs
+are needed depending on the stock/method:
+\itemize{
+\item \strong{AIGKC}: \code{list(max_ex = 0.15, avg_wt = 4.41, calc_wt = FALSE)}
+\itemize{
+\item \code{max_ex}: maximum exploitation rate
+\item \code{avg_wt}: average weight (lb) used in biomass calc. NUll if \code{calc_wt = T}
+\item \code{calc_wt}: logical, whether to calculate weight internally from model N matrix
+}
+\item \strong{BBRKC}: \code{list(input, avg_wt, calc_wt, mfa, mma, lma, esb)}
+\itemize{
+\item \code{input}: "gmacss", "survey", "lba" type data input
+\item \code{avg_wt}: average weight (lb) used in biomass calc. NUll if \code{calc_wt = T}
+\item \code{calc_wt}: logical, whether to calculate weight internally from model N matrix
+\item \code{mfa}: Current year mature female abundance, \verb{input = "survey" or "lba"} only
+\item \code{mma}: Current year mature male abundance, \verb{input = "survey" or "lba"} only
+\item \code{lma}: Current year legal male abundance, \verb{input = "survey" or "lba"} only
+\item \code{esb}: Current year effective spawning biomass, \verb{input = "survey" or "lba"} only
+}
+\item \strong{BSTC}: \code{list(input, mfb, mfb_avg, mmb, mmb_avg, pref_male, gamma_mmb, gamma_pref)}
+\itemize{
+\item \code{input}: "survey", "model_survey", or "model_population" method
+\item \code{mfb}: Current year mature female biomass (lb), \code{input = "survey"} only
+\item \code{mfb_avg}: Average reference period (1982 - 2018) mature female biomass (lb), \code{input = "survey"} only
+\item \code{mmb}: Current year mature male biomass (lb), \code{input = "survey"} only
+\item \code{mmb_avg}: Average reference period (1982 - 2018) mature male biomass (lb), \code{input = "survey"} only
+\item \code{pref_male}: Current year preferred male abundance and biomass, \code{input = "survey"} only
+\item \code{gamma_mmb}: Data frame with year and \code{gamma_mmb}, the percentage of EBS MMB within W166 or E166 subdistrict, \code{input = "model_survey"} or \code{"model_population"} only
+\item \code{gamma_pref}: Data frame with year and \code{gamma_pref}, the percentage of EBS preferred males within W166 or E166 subdistrict, \code{input = "model_survey"} or \code{"model_population"} only
+}
+\item \strong{BSSC}: \code{list(input, )}
+\itemize{
+\item \code{input}: "survey", "model_survey", or "model_population" method
+\item \code{b}: Current year total mature biomass (lb), \code{input = "survey"} only
+\item \code{bmsy}: Average reference period (1983 - (current year - 1)) total mature biomass (lb), \code{input = "survey"} only
+\item \code{mmb}: Current year mature male biomass (lb), \code{input = "survey"} only
+\item \code{pref_male}: Current year preferred male abundance and biomass, \code{input = "survey"} only
+\item \code{percent_new}: Data frame with year and percentage of new shell crab in preferred size (>= 101 mm) male abundance, \code{input = "model_survey"} or \code{"model_population"} only
+}
+}}
 }
 \value{
-Tibble of tac summary from.
+Tibble of tac summary with weights in millions of pounds.
 }
 \description{
 Isolate catch summary data from Gmacsall.out by model
-}
-\examples{
-gmacs_get_catch_summary(all_out = list(mod_23.0a, mod_23.1b))
-
 }

@@ -4,22 +4,58 @@
 \alias{gmacs_read_ctl}
 \title{Read .ctl file}
 \usage{
-gmacs_read_ctl(ctl_file, dat_file, version = NULL)
+gmacs_read_ctl(
+  ctl_file,
+  dat_file,
+  version = NULL,
+  n_proj_yrs = 0,
+  prj_file = NULL
+)
 }
 \arguments{
 \item{ctl_file}{NULL. Path to .ctl file.}
 
-\item{dat_file}{NULL. Path to .dat file.}
+\item{dat_file}{NULL. Path to .dat file. Needed to resolve dimensions (sex, shell, maturity,
+size bins, fleets) referenced by the .ctl file.}
 
-\item{version}{NULL. Character string denoting GMACS version. Default: "2.20.31".}
+\item{version}{NULL. Character string denoting GMACS version. Default: "2.20.44". The reader
+auto-detects and upgrades two common legacy control-file layouts that predate the 2.20.44
+format: (1) files with no "environmental treatments" section and a 17-value general-controls
+block, and (2) theta (leading parameter) lines with only 7 columns (no block/env-link/RW
+columns). Detected legacy inputs are read correctly and backfilled with 2.20.44-equivalent
+defaults so gmacs_write_ctl() can always write current-format output.}
+
+\item{n_proj_yrs}{\enumerate{
+\item Number of projection years used by the model's GMACS projection (.prj)
+file. GMACS sizes some year-indexed control-file inputs (currently: the weight-at-length
+matrix when lw_type == 3) using (nyrRetro + nproj + 1 - syr + 1), where nproj is the number
+of projection years -- a quantity that lives in the .prj file, not the .dat file, so
+gmacs_read_dat() has no way to supply it. Ignored if prj_file is supplied (nproj is then
+read directly from the .prj file); set this manually only if you don't have a .prj file.
+}}
+
+\item{prj_file}{NULL. Path to the model's .prj (projection) file, if available. When
+supplied, gmacs_read_prj() is used to read it and nproj (= pyr - terminal_year) is used
+in place of n_proj_yrs automatically -- this is the preferred way to handle lw_type == 3
+weight-at-length matrices rather than guessing n_proj_yrs by hand.}
 }
 \value{
-List of .ctl file contents. LIKELY STILL CONTAINS BUGS
+List of .ctl file contents. Parameter blocks (theta/growth/natural mortality/
+selectivity/retention/catchability/additional cv) are split into \code{main} (the base
+parameter line(s) as they appear for each parameter) and \code{extra} (the additional lines
+read when a parameter uses a block group or an environmental link) tibbles, matching the
+order the ADMB TPL code (gmacsbase.TPL) reads them in. LIKELY STILL CONTAINS BUGS -- some
+rarely-used options (e.g. spline natural mortality, pre-specified growth-transition
+matrices) are not fully supported and will stop with an informative message rather than
+silently mis-parse the file.
 }
 \description{
-Load .ctl file in R
+Load GMACS .ctl file in R
 }
 \examples{
-gmacs_read_ctl(ctl_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.ctl", dat_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.dat", model_name = "23.1b")
+gmacs_read_ctl(ctl_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.ctl", dat_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.dat")
 
+}
+\author{
+Claude AI
 }

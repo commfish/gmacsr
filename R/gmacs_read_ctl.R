@@ -1,1782 +1,668 @@
 #' Read .ctl file
 #'
-#' Load .ctl file in R
+#' Load GMACS .ctl file in R
 #' @param ctl_file NULL. Path to .ctl file.
-#' @param dat_file NULL. Path to .dat file.
-#' @param version NULL. Character string denoting GMACS version. Default: "2.20.31".
+#' @param dat_file NULL. Path to .dat file. Needed to resolve dimensions (sex, shell, maturity,
+#'   size bins, fleets) referenced by the .ctl file.
+#' @param version NULL. Character string denoting GMACS version. Default: "2.20.44". The reader
+#'   auto-detects and upgrades two common legacy control-file layouts that predate the 2.20.44
+#'   format: (1) files with no "environmental treatments" section and a 17-value general-controls
+#'   block, and (2) theta (leading parameter) lines with only 7 columns (no block/env-link/RW
+#'   columns). Detected legacy inputs are read correctly and backfilled with 2.20.44-equivalent
+#'   defaults so gmacs_write_ctl() can always write current-format output.
+#' @param n_proj_yrs 0. Number of projection years used by the model's GMACS projection (.prj)
+#'   file. GMACS sizes some year-indexed control-file inputs (currently: the weight-at-length
+#'   matrix when lw_type == 3) using (nyrRetro + nproj + 1 - syr + 1), where nproj is the number
+#'   of projection years -- a quantity that lives in the .prj file, not the .dat file, so
+#'   gmacs_read_dat() has no way to supply it. Ignored if prj_file is supplied (nproj is then
+#'   read directly from the .prj file); set this manually only if you don't have a .prj file.
+#' @param prj_file NULL. Path to the model's .prj (projection) file, if available. When
+#'   supplied, gmacs_read_prj() is used to read it and nproj (= pyr - terminal_year) is used
+#'   in place of n_proj_yrs automatically -- this is the preferred way to handle lw_type == 3
+#'   weight-at-length matrices rather than guessing n_proj_yrs by hand.
 
-#' @return List of .ctl file contents. LIKELY STILL CONTAINS BUGS
-#' @examples gmacs_read_ctl(ctl_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.ctl", dat_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.dat", model_name = "23.1b")
+#' @return List of .ctl file contents. Parameter blocks (theta/growth/natural mortality/
+#'   selectivity/retention/catchability/additional cv) are split into `main` (the base
+#'   parameter line(s) as they appear for each parameter) and `extra` (the additional lines
+#'   read when a parameter uses a block group or an environmental link) tibbles, matching the
+#'   order the ADMB TPL code (gmacsbase.TPL) reads them in. LIKELY STILL CONTAINS BUGS -- some
+#'   rarely-used options (e.g. spline natural mortality, pre-specified growth-transition
+#'   matrices) are not fully supported and will stop with an informative message rather than
+#'   silently mis-parse the file.
+#' @examples gmacs_read_ctl(ctl_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.ctl", dat_file = "./AIGKC/models/2024/may/EAG/23.1b/EAG_23_1b.dat")
+#'
+#' @author Claude AI
+#'
 #'
 #' @export
 #'
-gmacs_read_ctl <- function(ctl_file, dat_file, version = NULL){
+gmacs_read_ctl <- function(ctl_file, dat_file, version = NULL, n_proj_yrs = 0, prj_file = NULL){
 
-  if(is.null(version)){version = "2.20.31"}
-  if(version %in% c("2.20.31")){
-    # setup ----
+  if(is.null(version)){version = "2.20.44"}
+  if(version %in% c("2.20.44")){
 
-    # Suppress the NA message in the coercion to double
     options(warn = -1)
 
-    # read text file
-    ctl <- read.delim(ctl_file, sep = "", header = F, col.names = c(1:1000), fill = T, na.strings = "",
-                      colClasses = "character", comment.char = "#")
-    dat <- gmacs_read_dat(dat_file) # read data file for sex, shell, fleet information
-    # create out object
+    dat <- gmacs_read_dat(dat_file, version = version)
+
+    # if a .prj file is supplied, prefer its nproj (= pyr - terminal_year) over a hand-supplied
+    # n_proj_yrs -- see gmacs_read_prj() for how the projection file is parsed.
+    if(!is.null(prj_file)){
+      prj <- gmacs_read_prj(prj_file = prj_file, dat_file = dat_file, version = version)
+      n_proj_yrs <- prj$nproj
+    }
+
+    # ---- tokenizer -------------------------------------------------------------------------
+    # GMACS/ADMB reads .ctl files as a whitespace-delimited stream of tokens -- it does NOT
+    # care about line breaks. Some real control files pack several records on one line (e.g.
+    # a block-group's start/end year pairs) or spread one record across many lines (e.g. a
+    # pre-specified probability-at-size matrix, one row of the matrix per line). A row/column
+    # reader breaks on files like that, so we tokenize the whole file up front and read
+    # positionally instead.
+    raw_lines <- readLines(ctl_file, warn = FALSE)
+    has_env_section <- any(grepl("environmental treatment", raw_lines, ignore.case = TRUE))
+    legacy_format <- !has_env_section
+
+    raw_lines <- sub("#.*$", "", raw_lines)                 # strip comments (after the legacy-format check above)
+    toks <- strsplit(paste(raw_lines, collapse = " "), "[[:space:]]+")[[1]]
+    toks <- toks[nzchar(toks)]
+    pos <- 0
+    nx <- function(k = 1){
+      if(pos + k > length(toks)) stop("gmacs_read_ctl: ran out of tokens while reading the control file -- check dimensions/version.")
+      v <- suppressWarnings(as.numeric(toks[(pos + 1):(pos + k)]))
+      pos <<- pos + k
+      v
+    }
+
+    # ---- legacy-format detection ------------------------------------------------------------
+    # Presence of the (2.20.32+) "environmental treatments" section is used as the signal for
+    # which era of file this is: earlier files have neither that section nor the 2 extra
+    # general-control values (recZ_flag, copy-growth-to-females) added alongside/after it, and
+    # use a 7-column (no block/env/RW) format for theta parameter lines. This must be checked
+    # on the file BEFORE comments are stripped, since the marker text is itself a comment.
+
+    # ---- helper: safely resolve how many parameters an environmental link needs -----------
+    # A parameter's Env_L/Env_vr columns can be nonzero even in files that predate (or don't
+    # use) the global "environmental treatments" section this reader relies on to know how
+    # many parameters each treatment needs. Rather than let that produce a cryptic
+    # "non-numeric matrix extent" error deep in matrix(), fail with a clear explanation.
+    # ---- helper: safely resolve how many blocks a block group contains --------------------
+    # Same rationale as env_par_count() above: main$block[i] (or the equivalent control-matrix
+    # column) should index into blocks_per_group, but if it doesn't -- e.g. a genuinely
+    # unsupported block configuration, or upstream token misalignment from a section this
+    # reader doesn't yet handle correctly -- blocks_per_group[idx] silently returns NA, and
+    # 1:NA fails deep inside with an uninformative "NA/NaN argument" error. Fail clearly instead.
+    block_count <- function(idx, context){
+      if(is.na(idx) || idx < 1 || idx > length(blocks_per_group)){
+        stop(paste0("gmacs_read_ctl: ", context, " references block group ", idx, ", which doesn't exist ",
+                    "(the file defines ", length(blocks_per_group), " block group(s)). This usually means either ",
+                    "the file uses a block configuration this reader doesn't support, or an earlier section was ",
+                    "misread and the token stream has drifted out of alignment -- check the section just before this one."))
+      }
+      blocks_per_group[idx]
+    }
+
+    env_par_count <- function(idx, context){
+      if(is.null(n_env_par) || idx < 1 || idx > length(n_env_par)){
+        stop(paste0("gmacs_read_ctl: ", context, " uses an environmental link (Env_L/Env_vr) that doesn't ",
+                    "correspond to a treatment in the file's environmental-treatments section (or the file ",
+                    "has none, e.g. a pre-2.20.32 file using an older, unsupported environmental-link scheme). ",
+                    "Cannot determine how many extra parameter lines to read."))
+      }
+      n_env_par[idx]
+    }
+
     out <- list()
-    last <- 0
+    out$version <- version
+    out$legacy_format_detected <- legacy_format
+
+    # ---- helper: read a "main pars" + "extra pars" parameter group --------------------------
+    # Mirrors the ADMB pattern used throughout gmacsbase.TPL: read n_par "main" lines of 14
+    # columns (initial, lower_bound, upper_bound, prior_type, prior_1, prior_2, phase, block,
+    # blk_fn, env_l, env_vr, rw, rw_blk, rw_sigma), then -- in parameter order -- read any
+    # "extra" 8-column lines (initial, lower_bound, upper_bound, prior_type, prior_1, prior_2,
+    # phase, relative) triggered by block (one extra line per block in the block group) or by
+    # an environmental link (one extra line per environmental parameter for that treatment).
+    read_main_extra <- function(par_names, blocks_per_group, n_env_par, legacy_cols = FALSE){
+      n_par <- length(par_names)
+      if(!legacy_cols){
+        main <- matrix(nrow = n_par, ncol = 14)
+        for(i in 1:n_par){ main[i,] <- nx(14) }
+        main <- as_tibble(main) %>%
+          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2",
+                        "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
+          mutate(par = par_names)
+      } else {
+        # legacy 7-column theta format: initial, lower, upper, PHASE, prior_type, prior_1, prior_2
+        # (note phase/prior order is swapped relative to the modern 14-column format)
+        main <- matrix(nrow = n_par, ncol = 7)
+        for(i in 1:n_par){ main[i,] <- nx(7) }
+        main <- as_tibble(main) %>%
+          rename_all(~c("initial", "lower_bound", "upper_bound", "phase", "prior_type", "prior_1", "prior_2")) %>%
+          mutate(block = 0, blk_fn = 0, env_l = 0, env_vr = 0, rw = 0, rw_blk = 0, rw_sigma = 0, par = par_names) %>%
+          dplyr::select(initial, lower_bound, upper_bound, prior_type, prior_1, prior_2, phase,
+                        block, blk_fn, env_l, env_vr, rw, rw_blk, rw_sigma, par)
+      }
+
+      extra <- tibble(initial = numeric(0), lower_bound = numeric(0), upper_bound = numeric(0),
+                       prior_type = numeric(0), prior_1 = numeric(0), prior_2 = numeric(0),
+                       phase = numeric(0), relative = numeric(0), par = character(0))
+      for(i in 1:n_par){
+        if(main$block[i] > 0){
+          nb <- block_count(main$block[i], paste0("parameter '", main$par[i], "'"))
+          tmp <- matrix(nrow = nb, ncol = 8)
+          for(j in 1:nb){ tmp[j,] <- nx(8) }
+          as_tibble(tmp) %>%
+            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2",
+                          "phase", "relative")) %>%
+            mutate(par = paste0(main$par[i], "_block_group_", main$block[i], "_block_", 1:nb)) %>%
+            bind_rows(extra, .) -> extra
+        }
+        if(main$env_l[i] > 0){
+          ne <- env_par_count(main$env_vr[i], paste0("parameter '", main$par[i], "'"))
+          tmp <- matrix(nrow = ne, ncol = 8)
+          for(j in 1:ne){ tmp[j,] <- nx(8) }
+          as_tibble(tmp) %>%
+            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2",
+                          "phase", "relative")) %>%
+            mutate(par = paste0("env_link_", main$par[i], "_par_", 1:ne)) %>%
+            bind_rows(extra, .) -> extra
+        }
+      }
+      list(main = main, extra = extra)
+    }
 
     # block structure ----
 
-    n_block_groups <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    blocks_per_group <- NULL
-    for(i in 1:n_block_groups){
-      blocks_per_group[i] <- as.numeric(ctl[last + i, 1])
-    }; last <- last + n_block_groups
-    blocks <- matrix(nrow = sum(blocks_per_group), ncol = 2)
-    for(i in 1:sum(blocks_per_group)){
-      blocks[i,1:2] <- as.numeric(ctl[last + i, 1:2])
-    }; last <- last + nrow(blocks)
-    # out
-    tibble(block_group = rep(1:n_block_groups, blocks_per_group),
-           l_blk = blocks[,1],
-           u_blk = blocks[,2]) -> out$block_structure
+    n_block_groups <- nx(1)
+    blocks_per_group <- if(n_block_groups > 0) nx(n_block_groups) else numeric(0)
+    n_blocks_total <- sum(blocks_per_group)
+    blocks <- matrix(nrow = n_blocks_total, ncol = 2)
+    for(i in 1:n_blocks_total){ blocks[i,] <- nx(2) }
+    if(n_block_groups > 0){
+      out$block_structure <- tibble(block_group = rep(1:n_block_groups, blocks_per_group),
+                                     l_blk = blocks[,1], u_blk = blocks[,2])
+    } else {
+      out$block_structure <- tibble(block_group = numeric(0), l_blk = numeric(0), u_blk = numeric(0))
+    }
 
-    # other controls ----
+    # environmental setup ----
 
-    out$first_yr_rec <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$last_yr_rec <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$terminal_molt <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$rec_phase <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$rec_sex_ratio_phase <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$init_sex_ratio <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$init_conditions_type <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$ref_size_class <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$spr_lambda <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$spr_type <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$use_yr_avg_sex_ratio <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$spr_yrs_equil <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$dev_phase <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$first_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$first_full_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$last_full_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$last_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$recruitment_size_distribution_option <- as.numeric(ctl[last + 1, 1]); last <- last + 1
+    n_env_par <- NULL
+    if(!legacy_format){
+      out$n_env_treatments <- nx(1)
+      if(out$n_env_treatments > 0){ n_env_par <- nx(out$n_env_treatments) } else { n_env_par <- numeric(0) }
+      out$env_link_nums <- if(length(n_env_par) > 0) n_env_par else NULL
+      env_specs <- tibble(treatment = numeric(0), link = numeric(0), env_index = numeric(0),
+                           power = numeric(0), zscore_start = numeric(0), zscore_end = numeric(0))
+      if(out$n_env_treatments > 0){
+        for(ii in 1:out$n_env_treatments){
+          for(jj in 1:n_env_par[ii]){
+            vals <- nx(4)
+            env_specs <- bind_rows(env_specs, tibble(treatment = ii, link = jj, env_index = vals[1],
+                                                       power = vals[2], zscore_start = vals[3], zscore_end = vals[4]))
+          }
+        }
+      }
+      out$env_specs <- env_specs
+    } else {
+      out$n_env_treatments <- 0
+      out$env_link_nums <- NULL
+      out$env_specs <- tibble(treatment = numeric(0), link = numeric(0), env_index = numeric(0),
+                               power = numeric(0), zscore_start = numeric(0), zscore_end = numeric(0))
+    }
+
+    # general controls ----
+
+    n_general <- if(legacy_format) 17 else 19
+    model_controls <- nx(n_general)
+    out$first_yr_rec <- model_controls[1]
+    out$last_yr_rec <- model_controls[2]
+    out$terminal_molt <- model_controls[3]
+    out$rec_phase <- model_controls[4]
+    out$rec_sex_ratio_phase <- model_controls[5]
+    out$init_sex_ratio <- model_controls[6]
+    out$init_conditions_type <- model_controls[7]
+    out$ref_size_class <- model_controls[8]
+    out$spr_lambda <- model_controls[9]
+    out$stock_recruit_relationship <- model_controls[10]
+    out$use_yr_avg_sex_ratio <- model_controls[11]
+    out$years_to_compute_equilibria <- model_controls[12]
+    out$dev_phase <- model_controls[13]
+    out$first_bias_correction <- model_controls[14]
+    out$first_full_bias_correction <- model_controls[15]
+    out$last_full_bias_correction <- model_controls[16]
+    out$last_bias_correction <- model_controls[17]
+    out$recruitment_size_distribution_option <- if(n_general >= 18) model_controls[18] else 0
+    out$copy_growth_males_to_females <- if(n_general >= 19) model_controls[19] else 0
 
     # thetas ----
 
-    if(out$init_conditions_type == 2){
-      tmp <- matrix(nrow = 3 + (2 * dat$n_sex) + 3 + (dat$n_sex * dat$n_shell * dat$n_maturity * dat$n_size_bins), ncol = 7)
-      for(i in 1:nrow(tmp)) {
-        tmp[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
+    ntheta <- 3 + 2 * dat$n_sex + 3
+    nthetatest <- 0
+    if(out$init_conditions_type == 1){nthetatest <- dat$n_fleets}
+    if(out$init_conditions_type == 2){nthetatest <- dat$n_size_bins * dat$n_sex * dat$n_maturity * dat$n_shell}
+    if(out$init_conditions_type == 3){nthetatest <- (dat$n_size_bins * dat$n_sex * dat$n_maturity * dat$n_shell - 1)}
+    if(out$init_conditions_type == 5){nthetatest <- 0}
+    ntheta <- ntheta + nthetatest
+
+    theta_names <- c("log_R0", "log_Rini", "log_Rbar",
+                     expand_grid(sex = 1:dat$n_sex, prefix = c("rec_a_sex_", "rec_b_sex_")) %>%
+                       mutate(par = paste0(prefix, sex)) %>% pull(par),
+                     "log_sigmaR", "steepness", "rho")
+    if(nthetatest > 0){
+      if(out$init_conditions_type == 1){
+        theta_names <- c(theta_names, paste0("log_finit_fleet_", 1:dat$n_fleets))
       }
-
-      as_tibble(tmp) %>%
-        rename_all(~c("initial", "lower_bound", "upper_bound", "phase", "prior_type", "prior_1", "prior_2")) %>%
-        mutate(parameter = c("log_R0", "log_Rini", "log_Rbar",
-                             expand_grid(sex = 1:dat$n_sex, prefix = c("rec_a_sex_", "rec_b_sex_")) %>%
-                               mutate(par = paste0(prefix, sex)) %>%
-                               pull(par),
-                             "log_sigmaR", "steepness", "rho",
-                             expand_grid(prefix = "scaled_log_N_dev",
-                                         sex = paste0("_sex_", 1:dat$n_sex),
-                                         maturity = paste0("_maturity_", 1:dat$n_maturity),
-                                         shell = paste0("_shell_", 1:dat$n_shell),
-                                         class = paste0("_class_", 1:dat$n_size_bins)) %>%
-                               mutate(par = paste0(prefix, sex, shell, maturity, class)) %>%
-                               pull(par) )) -> out$thetas
-    }
-    if(out$init_conditions_type == 3){
-      tmp <- matrix(nrow = 3 + (2 * dat$n_sex) + 3 + (dat$n_sex * dat$n_shell * dat$n_maturity * dat$n_size_bins - 1), ncol = 7)
-      for(i in 1:nrow(tmp)) {
-        tmp[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
+      if(out$init_conditions_type %in% c(2,3)){
+        extra_names <- expand_grid(prefix = "initial_logN",
+                                    sex = paste0("_sex_", 1:dat$n_sex),
+                                    maturity = paste0("_maturity_", 1:dat$n_maturity),
+                                    shell = paste0("_shell_", 1:dat$n_shell),
+                                    class = paste0("_class_", 1:dat$n_size_bins)) %>%
+          mutate(par = paste0(prefix, sex, maturity, shell, class)) %>% pull(par)
+        if(out$init_conditions_type == 3) extra_names <- extra_names[-out$ref_size_class]
+        theta_names <- c(theta_names, extra_names)
       }
-
-      as_tibble(tmp) %>%
-        rename_all(~c("initial", "lower_bound", "upper_bound", "phase", "prior_type", "prior_1", "prior_2")) %>%
-        mutate(parameter = c("log_R0", "log_Rini", "log_Rbar",
-                             expand_grid(sex = 1:dat$n_sex, prefix = c("rec_a_sex_", "rec_b_sex_")) %>%
-                               mutate(par = paste0(prefix, sex)) %>%
-                               pull(par),
-                             "log_sigmaR", "steepness", "rho",
-                             expand_grid(prefix = "scaled_log_N_dev",
-                                         sex = paste0("_sex_", 1:dat$n_sex),
-                                         maturity = paste0("_maturity_", 1:dat$n_maturity),
-                                         shell = paste0("_shell_", 1:dat$n_shell),
-                                         class = paste0("_class_", 1:dat$n_size_bins)) %>%
-                               mutate(par = paste0(prefix, sex, shell, maturity, class)) %>%
-                               pull(par) %>% .[-out$ref_size_class])) -> out$thetas
     }
-    last <- last + nrow(tmp)
 
-    # allometry, maturity, legal ----
+    tmp <- read_main_extra(theta_names, blocks_per_group, n_env_par, legacy_cols = legacy_format)
+    out$thetas <- list(main = tmp$main, extra = tmp$extra)
 
-    ## allometry
-    out$allometry_type <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    if(out$allometry_type == 2) {
-      tmp <- matrix(ncol = dat$n_size_bins, nrow = dat$n_sex)
-      for(i in 1:nrow(tmp)) {
-        tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
+    # allometry ----
+
+    out$lw_type <- nx(1)
+    if(out$lw_type == 1){
+      n_lw <- dat$n_sex * dat$n_maturity
+      tmp <- matrix(nrow = n_lw, ncol = 2)
+      for(i in 1:n_lw){ tmp[i,] <- nx(2) }
+      out$allometry_pars <- as_tibble(tmp) %>% rename_all(~c("alpha","beta")) %>%
+        bind_cols(expand_grid(maturity = 1:dat$n_maturity, sex = 1:dat$n_sex) %>% dplyr::select(sex, maturity), .)
+      out$allometry <- NULL
+    }
+    if(out$lw_type %in% c(2,3)){
+      lw_dim <- dat$n_sex * dat$n_maturity
+      if(out$lw_type == 3){lw_dim <- lw_dim * (length(dat$start_year:dat$terminal_year) + n_proj_yrs + 1)}
+      tmp <- matrix(nrow = lw_dim, ncol = dat$n_size_bins)
+      for(i in 1:lw_dim){ tmp[i,] <- nx(dat$n_size_bins) }
+      tmp <- as_tibble(tmp) %>% rename_all(~as.character(dat$size_bins[-length(dat$size_bins)]))
+      if(out$lw_type == 2){
+        out$allometry <- tmp %>%
+          bind_cols(expand_grid(maturity = 1:dat$n_maturity, sex = 1:dat$n_sex) %>% dplyr::select(sex, maturity), .) %>%
+          pivot_longer(3:ncol(.), names_to = "size", values_to = "wt") %>% mutate(size = as.numeric(size))
       }
-
-      as_tibble(tmp) %>%
-        rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-        mutate(sex = paste0("sex_", 1:dat$n_sex)) %>%
-        pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "wt") %>%
-        mutate(size = as.numeric(size)) -> out$allometry
-      last <- last + nrow(tmp)
-    }
-    if(out$allometry_type == 3) {
-      out$allometry <- list()
-      for(i in 1:dat$n_sex){
-        out$allometry[[i]] <- matrix(ncol = dat$n_size_bins, nrow = length(dat$start_year:dat$terminal_year)+1)
-        for(j in 1:nrow(out$allometry[[i]])) {
-          out$allometry[[i]][j, 1:ncol(out$allometry[[i]])] <- as.numeric(ctl[last + j, 1:ncol(out$allometry[[i]])])
-        }
-        out$allometry[[i]] %>%
-          as_tibble() %>%
-          rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-          bind_cols(tibble(year = c(dat$start_year:(dat$terminal_year+1))), .) -> out$allometry[[i]]
-        last <- last + nrow(out$allometry[[i]])
-
+      if(out$lw_type == 3){
+        out$allometry <- tmp %>%
+          bind_cols(expand_grid(year = dat$start_year:(dat$terminal_year + n_proj_yrs + 1), maturity = 1:dat$n_maturity, sex = 1:dat$n_sex) %>%
+                      dplyr::select(sex, maturity, year), .) %>%
+          pivot_longer(4:ncol(.), names_to = "size", values_to = "wt") %>% mutate(size = as.numeric(size))
       }
-      names(out$allometry) <- paste0("sex_", 1:dat$n_sex)
-
+      out$allometry_pars <- NULL
     }
 
+    # maturity, legal ----
 
-    ## maturity
-    tmp <- matrix(ncol = dat$n_size_bins, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
+    tmp <- matrix(nrow = dat$n_sex, ncol = dat$n_size_bins)
+    for(i in 1:dat$n_sex){ tmp[i,] <- nx(dat$n_size_bins) }
+    out$maturity <- as_tibble(tmp) %>% rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
+      mutate(sex = 1:dat$n_sex) %>% pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "maturity") %>%
+      mutate(size = as.numeric(size))
+
+    tmp <- matrix(nrow = dat$n_sex, ncol = dat$n_size_bins)
+    for(i in 1:dat$n_sex){ tmp[i,] <- nx(dat$n_size_bins) }
+    out$legal <- as_tibble(tmp) %>% rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
+      mutate(sex = 1:dat$n_sex) %>% pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "legal") %>%
+      mutate(size = as.numeric(size))
+
+    # growth parameter controls ----
+
+    out$n_size_class_rec <- nx(dat$n_sex)
+    out$use_func_maturity <- nx(1)
+
+    growth_controls <- matrix(0, nrow = 3 * dat$n_sex, ncol = 3)
+    for(i in 1:dat$n_sex){growth_controls[i,] <- nx(3)}
+    for(i in 1:dat$n_sex){v <- nx(2); growth_controls[dat$n_sex + i, c(1,3)] <- v}
+    if(dat$n_maturity == 2){
+      for(i in 1:dat$n_sex){v <- nx(2); growth_controls[2*dat$n_sex + i, c(1,3)] <- v}
     }
-    as_tibble(tmp) %>%
-      rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-      mutate(sex = paste0("sex_", 1:dat$n_sex)) %>%
-      pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "maturity") %>%
-      mutate(size = as.numeric(size)) -> out$maturity
-    last <- last + nrow(tmp)
+    n_growth_rows <- if(dat$n_maturity == 2) 3 * dat$n_sex else 2 * dat$n_sex
+    growth_controls <- growth_controls[1:n_growth_rows, , drop = FALSE]
+    out$growth_controls <- as_tibble(growth_controls) %>%
+      rename_all(~c("type_1", "type_2", "block")) %>%
+      mutate(component = rep(c("growth_transition", "molt_probability", "mature_probability"), each = dat$n_sex)[1:n_growth_rows],
+             sex = rep(1:dat$n_sex, 3)[1:n_growth_rows]) %>%
+      dplyr::select(component, sex, type_1, type_2, block)
 
-    ## legal status
-    tmp <- matrix(ncol = dat$n_size_bins, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
+    n_years <- length(dat$start_year:dat$terminal_year)
+    n_growth_groups <- if(dat$n_maturity == 2) 3*dat$n_sex else 2*dat$n_sex
+
+    n_par_growth <- rep(0, n_growth_groups)
+    for(ig in 1:n_growth_groups){
+      if(ig <= dat$n_sex){
+        t1 <- growth_controls[ig,1]; t2 <- growth_controls[ig,2]
+        if(t1 %in% c(5,6)) {n_par_growth[ig] <- 3}
+        else if(t1 == 7) {n_par_growth[ig] <- 4}
+        else if(t1 %in% c(1,2)) {n_par_growth[ig] <- 0} # pre-specified matrix, handled separately below
+        else if(t2 == 1) {n_par_growth[ig] <- 3}
+        else if(t2 == 4) {n_par_growth[ig] <- 3}
+        else if(t2 == 5) {n_par_growth[ig] <- 5}
+        else if(t2 %in% c(2,3)) {n_par_growth[ig] <- dat$n_size_bins + 1}
+        else {n_par_growth[ig] <- 0}
+      }
+      if(ig > dat$n_sex & ig <= 2*dat$n_sex){
+        t1 <- growth_controls[ig,1]
+        if(t1 == 2) {n_par_growth[ig] <- 2}
+        else if(t1 == 3) {n_par_growth[ig] <- dat$n_size_bins}
+        else {n_par_growth[ig] <- 0} # includes t1 %in% c(0,1): pre-specified / constant -- no estimated pars
+      }
+      if(ig > 2*dat$n_sex & ig <= 3*dat$n_sex){
+        t1 <- growth_controls[ig,1]
+        if(t1 == 2) {n_par_growth[ig] <- 2}
+        else if(t1 == 3) {n_par_growth[ig] <- dat$n_size_bins}
+        else {n_par_growth[ig] <- 0}
+      }
     }
-    as_tibble(tmp) %>%
-      rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-      mutate(sex = paste0("sex_", 1:dat$n_sex)) %>%
-      pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "legal") %>%
-      mutate(size = as.numeric(size)) -> out$legal_status
-    last <- last + nrow(tmp)
 
-    # growth controls ----
-
-    out$max_rec_class <- as.numeric(ctl[last + 1, 1:dat$n_sex]); last <- last + 1
-    out$functional_maturity <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-
-    ## growth setup
-    tmp <- matrix(ncol = 3, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
-    }
-    as_tibble(tmp) %>%
-      rename_all(~c("growth_mat_type", "growth_inc_type", "block_group")) %>%
-      mutate(sex = 1:dat$n_sex) %>%
-      dplyr::select(4, 1:3) -> out$growth_options; last <- last + nrow(tmp)
-
-    ## molt probability setup
-    tmp <- matrix(ncol = 2, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
-    }
-    as_tibble(tmp) %>%
-      rename_all(~c("molt_prob_type", "block_group")) %>%
-      mutate(sex = 1:dat$n_sex) %>%
-      dplyr::select(3, 1:2) -> out$molt_probability_options; last <- last + nrow(tmp)
-
-    ## growth pars
-    ### number of pars per growth type
-    tibble(growth_inc_type = 1:4,
-           n_pars = c(3, dat$n_size_bins+1, dat$n_size_bins+1, 2)) -> growth_types
-    ### get number of expected growth pars
-    out$growth_options %>%
-      left_join(growth_types, by = join_by(growth_inc_type)) -> growth_tmp
-    ### read growth pars
     growth_pars <- list()
-    for(i in 1:nrow(growth_tmp)){
-      if(growth_tmp$growth_inc_type[i] < 0) {break}
-      if(growth_tmp$growth_inc_type[i] == 1) {
-        # growth pars main
-        growth_pars[[i]] <- list()
-        growth_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(growth_tmp[i,5]))
-        for(j in 1:nrow(growth_pars[[i]]$main)) {
-          growth_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(growth_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = c(paste0(c("alpha_sex_", "beta_sex_"), i), paste0("gscale_sex_", i))) -> growth_pars[[i]]$main
-        last <- last + nrow(growth_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) == 0){growth_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          growth_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          growth_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(growth_pars[[i]]$extra)) {
-            growth_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(growth_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> growth_pars[[i]]$extra
-          last <- last + nrow(growth_pars[[i]]$extra)
-        }
-      }
-      if(growth_tmp$growth_inc_type[i] == 3) {
-        # growth pars main
-        growth_pars[[i]] <- list()
-        growth_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(growth_tmp[i,5]))
-        for(j in 1:nrow(growth_pars[[i]]$main)) {
-          growth_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(growth_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = c(paste0("molt_increment_base_sex_", i, "_class_", 1:dat$n_size_bins), paste0("gscale_base_sex_", i))) -> growth_pars[[i]]$main
-        last <- last + nrow(growth_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) == 0){growth_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          growth_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          growth_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(growth_pars[[i]]$extra)) {
-            growth_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(growth_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> growth_pars[[i]]$extra
-          last <- last + nrow(growth_pars[[i]]$extra)
-        }
-      }
-
-    }
-    if(length(growth_pars) > 0) { names(growth_pars) <- paste0("sex_", 1:dat$n_sex) }
-
-    ## molt pars
-    tibble(molt_prob_type = 0:3,
-           n_pars = c(NA, 0, 2, NA)) -> molt_types
-    ### get number of expected growth pars
-    out$molt_probability_options %>%
-      left_join(molt_types, by = join_by(molt_prob_type)) -> molt_tmp
-    ### read molt pars
-    molt_pars <- list()
-    for(i in 1:nrow(molt_tmp)){
-      if(molt_tmp$molt_prob_type[i] == 1) {
-        molt_pars[[i]] <- list()
-        molt_pars[[i]]$main <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, block = NA,
-                                      blk_fn = NA, env_l = NA, env_vr = NA, rw = NA, rw_blk = NA, rw_sigma = NA)[-1,]
-        molt_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]
-      }
-      if(molt_tmp$molt_prob_type[i] == 2) {
-        # growth pars main
-        molt_pars[[i]] <- list()
-        molt_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(molt_tmp[i,4]))
-        for(j in 1:nrow(molt_pars[[i]]$main)) {
-          molt_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(molt_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = c(paste0("molt_probability_mu_base_sex_", i), paste0("molt_probability_cv_base_sex_", i) )) -> molt_pars[[i]]$main
-        last <- last + nrow(molt_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(molt_pars[[i]]$main, block != 0)) == 0){molt_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(molt_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          molt_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          molt_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(molt_pars[[i]]$extra)) {
-            molt_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(molt_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> molt_pars[[i]]$extra
-          last <- last + nrow(molt_pars[[i]]$extra)
-        }
+    for(ig in 1:n_growth_groups){
+      if(n_par_growth[ig] > 0){
+        comp <- if(ig <= dat$n_sex) "growth_transition" else if (ig <= 2*dat$n_sex) "molt_probability" else "mature_probability"
+        h <- ((ig - 1) %% dat$n_sex) + 1
+        nm <- paste0(comp, "_sex_", h, "_par_", 1:n_par_growth[ig])
+        tmp <- read_main_extra(nm, blocks_per_group, n_env_par, legacy_cols = FALSE)
+        growth_pars[[paste0(comp, "_sex_", h)]] <- list(main = tmp$main, extra = tmp$extra)
       }
     }
-    names(molt_pars) <- paste0("sex_", 1:dat$n_sex)
-
-    # custom growth matrix
-    out$growth_matrix <- list()
-    for(i in 1:nrow(growth_tmp)){
-      if(growth_tmp$growth_mat_type[i] == 1){
-        out$growth_matrix[[i]] <- matrix(ncol = dat$n_size_bins, nrow = dat$n_size_bins)
-        for(j in 1:nrow(out$growth_matrix[[i]] )) {
-          out$growth_matrix[[i]][j, 1:ncol(out$growth_matrix[[i]])] <- as.numeric(ctl[last + j, 1:ncol(out$growth_matrix[[i]])])
-        }
-        names(out$growth_matrix)[i] <- paste0("sex_", i)
-        last <- last + nrow(out$growth_matrix[[i]])
-      }
-    }
-    # null if no custom growth matrix
-    if(length(out$growth_matrix) == 0) {out$growth_matrix <- NULL}
-
-    ### write to out
     out$growth_pars <- growth_pars
-    out$molt_probability_pars <- molt_pars
+
+    # custom (pre-specified) growth-transition / molt / mature probability matrices ----
+    # Observed in real control files: pre-specified probability-at-size matrices are read as
+    # one row per model year (start_year:terminal_year), n_size_bins columns, one such matrix
+    # per sex, in ig (component, sex) order. NOTE: unlike the lw_type==3 weight matrix above,
+    # this has only been verified against files with n_proj_yrs == 0 (the TPL's row count for
+    # these matrices comes from a distinct "number of blocks with changing values" computation,
+    # not simply nyr+nproj-syr+1) -- if you have a model with projection years AND a pre-specified
+    # molt/mature probability matrix, this may need further adjustment; flag it if it fails here.
+    custom_matrices <- list()
+    for(h in 1:dat$n_sex){
+      if(growth_controls[h, 1] %in% c(1,2)){ # pre-specified growth-transition or size-transition matrix
+        tmp <- matrix(nrow = dat$n_size_bins, ncol = dat$n_size_bins)
+        for(i in 1:dat$n_size_bins){ tmp[i,] <- nx(dat$n_size_bins) }
+        custom_matrices[[paste0("growth_transition_sex_", h)]] <- as_tibble(tmp) %>%
+          rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
+          mutate(premolt_size = dat$size_bins[-length(dat$size_bins)]) %>% dplyr::select(premolt_size, everything())
+      }
+    }
+    for(h in 1:dat$n_sex){
+      ig <- dat$n_sex + h
+      if(growth_controls[ig, 1] == 0){ # pre-specified molt probability
+        tmp <- matrix(nrow = n_years, ncol = dat$n_size_bins)
+        for(i in 1:n_years){ tmp[i,] <- nx(dat$n_size_bins) }
+        custom_matrices[[paste0("molt_probability_sex_", h)]] <- as_tibble(tmp) %>%
+          rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
+          mutate(year = dat$start_year:dat$terminal_year) %>% dplyr::select(year, everything())
+      }
+    }
+    if(dat$n_maturity == 2){
+      for(h in 1:dat$n_sex){
+        ig <- 2*dat$n_sex + h
+        if(growth_controls[ig, 1] == 0){ # pre-specified mature probability
+          tmp <- matrix(nrow = n_years, ncol = dat$n_size_bins)
+          for(i in 1:n_years){ tmp[i,] <- nx(dat$n_size_bins) }
+          custom_matrices[[paste0("mature_probability_sex_", h)]] <- as_tibble(tmp) %>%
+            rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
+            mutate(year = dat$start_year:dat$terminal_year) %>% dplyr::select(year, everything())
+        }
+      }
+    }
+    out$growth_custom_matrices <- if(length(custom_matrices) > 0) custom_matrices else NULL
 
     # natural mortality controls ----
 
-    ## options
-    out$natural_mortality_options <- matrix(ncol = 13, nrow = dat$n_sex * dat$n_maturity)
-    for(i in 1:nrow(out$natural_mortality_options)){
-      out$natural_mortality_options[i, 1:13] <- as.numeric(ctl[last + i, 1:13])
-    }
-    as_tibble(out$natural_mortality_options) %>%
-      rename_all(~c("relative", "type", "extra", "brkpts", "mirror", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "sigma_rw", "mirror_rw")) -> out$natural_mortality_options
-    last <- last + nrow(out$natural_mortality_options)
-    ## brkpts
-    out$natural_mortality_brkpts <- list()
-    for(i in 1:nrow(out$natural_mortality_options)){
-      if(out$natural_mortality_options$brkpts[i] > 0){
-        out$natural_mortality_brkpts[[i]] <- vector()
-        out$natural_mortality_brkpts[[i]][1:out$natural_mortality_options$brkpts] <- as.numeric(ctl[last + i, 1:out$natural_mortality_options$brkpts])
-        names(out$natural_mortality_brkpts)[i] <- paste0("sex_", i, "_maturity_", i)
+    n_m_groups <- dat$n_maturity * dat$n_sex
+    m_controls <- matrix(nrow = n_m_groups, ncol = 13)
+    for(i in 1:n_m_groups){ m_controls[i,] <- nx(13) }
+    out$natural_mortality_controls <- as_tibble(m_controls) %>%
+      rename_all(~c("relative", "type", "extra", "brkpts", "mirror", "block", "block_fn",
+                    "env_l", "env_vr", "rw", "rw_blk", "sigma_rw", "mirror_rw")) %>%
+      mutate(sex = rep(1:dat$n_sex, each = dat$n_maturity), maturity = rep(1:dat$n_maturity, dat$n_sex)) %>%
+      dplyr::select(sex, maturity, everything())
+
+    max_m_breaks <- max(m_controls[,4])
+    m_breaks <- NULL
+    if(max_m_breaks > 0){
+      m_breaks <- list()
+      for(ig in 1:n_m_groups){
+        if(m_controls[ig,4] > 0){ m_breaks[[ig]] <- nx(m_controls[ig,4]) }
       }
     }
-    if(length(out$natural_mortality_brkpts) == 0) {out$natural_mortality_brkpts <- NULL}
-    last <- last + length(out$natural_mortality_brkpts)
+    out$m_breaks <- m_breaks
 
-    ## types of natural morality
-    tibble(type = 0:1,
-           n_pars = c(1, NA)) -> nat_m_types
-    ## get number of expected pars
-    out$natural_mortality_options %>%
-      left_join(nat_m_types, by = join_by(type)) %>%
-      mutate(n_pars = n_pars + brkpts) %>%
-      mutate(sex_mat = expand_grid(sex = 1:dat$n_sex, mat = 1:dat$n_maturity) %>%
-               mutate(sex_mat = paste0("sex_", sex, "_maturity_", mat)) %>% pull(sex_mat)) -> nat_m_tmp
+    if(any(m_controls[,2] == 1)) stop("gmacs_read_ctl: spline-based natural mortality (M type = 1) is not yet supported.")
 
-    nat_m_pars <- list()
-    for(i in 1:nrow(out$natural_mortality_options)){
-      nat_m_pars[[i]] <- list()
-      if(nat_m_tmp$type[i] == 0){
-        nat_m_pars[[i]]$main <- matrix(ncol = 7, nrow = nat_m_tmp$n_pars[i])
-        for(j in 1:nrow(nat_m_pars[[i]]$main)) {
-          nat_m_pars[[i]]$main[j,] <- as.numeric(ctl[last+j, 1:7])
-        }
-
-        as_tibble(nat_m_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-          mutate(par = ifelse(nat_m_tmp$brkpts[i] == 0,
-                              paste0("M_base_", nat_m_tmp$sex_mat[i]),
-                              c(paste0("M_base_", nat_m_tmp$sex_mat[i]),
-                                paste0("M_base_", nat_m_tmp$sex_mat[i], "_brk_", 1:nat_m_tmp$brkpts[i])))) -> nat_m_pars[[i]]$main
-        last <- last + nrow(nat_m_pars[[i]]$main)
-        if(nat_m_tmp$block[i] == 0) {nat_m_pars[[i]]$extra <- nat_m_pars[[i]]$main %>% dplyr::slice(-1:-nrow(.)) }
-        if(nat_m_tmp$block[i] > 0) {
-          # get names (and number) of extra pars
-          nat_m_pars[[i]]$main %>%
-            mutate(n_blocks = blocks_per_group[nat_m_tmp$block[i]]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-          nat_m_pars[[i]]$extra <- matrix(ncol = 7, nrow = length(extra_pars))
-          for(j in 1:nrow(nat_m_pars[[i]]$extra)) {
-            nat_m_pars[[i]]$extra[j, 1:7] <- as.numeric(ctl[last + j, 1:7])
+    m_par_names <- NULL
+    for(h in 1:dat$n_sex){
+      for(m in 1:dat$n_maturity){
+        ig <- (h - 1) * dat$n_maturity + m
+        if(m_controls[ig, 5] == 0){
+          m_par_names <- c(m_par_names, paste0("M_base_sex_", h, "_maturity_", m))
+          if(m_controls[ig, 4] > 0){
+            m_par_names <- c(m_par_names, paste0("M_sex_", h, "_maturity_", m, "_breakpoint_", 1:m_controls[ig,4]))
           }
-          as_tibble(nat_m_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-            mutate(par = extra_pars) -> nat_m_pars[[i]]$extra
-          last <- last + nrow(nat_m_pars[[i]]$extra)
+          if(m_controls[ig, 6] > 0){
+            nb <- block_count(m_controls[ig, 6], paste0("natural mortality (sex ", h, ", maturity ", m, ")"))
+            m_par_names <- c(m_par_names, paste0("M_sex_", h, "_maturity_", m, "_block_group_", m_controls[ig,6], "_block_", 1:nb))
+          }
+          if(m_controls[ig, 8] != 0){
+            ne <- env_par_count(m_controls[ig, 9], paste0("natural mortality (sex ", h, ", maturity ", m, ")"))
+            m_par_names <- c(m_par_names, paste0("M_sex_", h, "_maturity_", m, "_env_link_par_", 1:ne))
+          }
         }
       }
     }
-    # rename list
-    names(nat_m_pars) <- nat_m_tmp$sex_mat
-    # write to out object
-    out$natural_mortality_pars <- nat_m_pars
+    n_Mpar <- length(m_par_names)
+    tmp <- matrix(nrow = n_Mpar, ncol = 7)
+    for(i in 1:n_Mpar){ tmp[i,] <- nx(7) }
+    out$natural_mortality_pars <- as_tibble(tmp) %>%
+      rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
+      mutate(par = m_par_names)
 
-    # selectivity controls ----
+    # selectivity / retention parameter controls ----
 
-    ## selex options
-    out$selectivity_options <- matrix(ncol = dat$n_fleets, nrow = 2 + 4*dat$n_sex)
-    for(i in 1:nrow(out$selectivity_options)){
-      out$selectivity_options[i, 1:ncol(out$selectivity_options)] <- as.numeric(ctl[last+i, 1:ncol(out$selectivity_options)])
+    slx_bsex <- matrix(nrow = 2, ncol = dat$n_fleets)
+    slx_type <- matrix(nrow = 2*dat$n_sex, ncol = dat$n_fleets)
+    slx_extra <- matrix(nrow = 2*dat$n_sex, ncol = dat$n_fleets)
+    slx_max_at_1 <- matrix(nrow = dat$n_sex, ncol = dat$n_fleets)
+    slx_1_at_size <- matrix(nrow = dat$n_sex, ncol = dat$n_fleets)
+    slx_nret <- matrix(nrow = dat$n_sex, ncol = dat$n_fleets)
+    ret_max <- matrix(nrow = dat$n_sex, ncol = dat$n_fleets)
+
+    slx_bsex[1,] <- nx(dat$n_fleets)
+    for(h in 1:dat$n_sex){slx_type[h,] <- nx(dat$n_fleets)}
+    slx_include <- nx(dat$n_fleets)
+    for(h in 1:dat$n_sex){slx_extra[h,] <- nx(dat$n_fleets)}
+    for(h in 1:dat$n_sex){slx_max_at_1[h,] <- nx(dat$n_fleets)}
+    for(h in 1:dat$n_sex){slx_1_at_size[h,] <- nx(dat$n_fleets)}
+
+    slx_bsex[2,] <- nx(dat$n_fleets)
+    for(h in 1:dat$n_sex){slx_type[dat$n_sex+h,] <- nx(dat$n_fleets)}
+    for(h in 1:dat$n_sex){slx_nret[h,] <- nx(dat$n_fleets)}
+    for(h in 1:dat$n_sex){slx_extra[dat$n_sex+h,] <- nx(dat$n_fleets)}
+    for(h in 1:dat$n_sex){ret_max[h,] <- nx(dat$n_fleets)}
+
+    out$selectivity_options <- list(sex_specific_selectivity = slx_bsex[1,], sex_specific_retention = slx_bsex[2,],
+                                     selectivity_type = slx_type[1:dat$n_sex,,drop=FALSE],
+                                     retention_type = slx_type[(dat$n_sex+1):(2*dat$n_sex),,drop=FALSE],
+                                     selectivity_within_another_fleet = slx_include,
+                                     selectivity_extra_pars = slx_extra[1:dat$n_sex,,drop=FALSE],
+                                     retention_extra_pars = slx_extra[(dat$n_sex+1):(2*dat$n_sex),,drop=FALSE],
+                                     max_selectivity_at_1 = slx_max_at_1, size_class_selectivity_1 = slx_1_at_size,
+                                     retention_flag = slx_nret, estimate_max_retention = ret_max)
+
+    n_par_selex <- function(type_code, extra_val, nclass){
+      if(type_code < 0) return(0)
+      if(type_code == 0) return(nclass)
+      if(type_code == 1) return(extra_val)
+      if(type_code == 2) return(2)
+      if(type_code == 3) return(2)
+      if(type_code == 4) return(3)
+      if(type_code == 5) return(0) # flat = 0 -- fixed internally, not read from file
+      if(type_code == 6) return(0) # flat = 1 -- fixed internally, not read from file
+      if(type_code == 7) return(4)
+      if(type_code == 8) return(2 + extra_val)
+      if(type_code == 9) return(2 * extra_val)
+      if(type_code == 10) return(2)
+      if(type_code == 11) return(0)
+      if(type_code == 12) return(2 * extra_val)
+      if(type_code == 13) return(5)
+      if(type_code == 14) return(2)
+      if(type_code == 15) return(5)
+      return(0)
     }
-    t(out$selectivity_options) %>%
-      as_tibble %>%
-      rename_all(~ c("sex_specific", paste0("type_sex_", 1:dat$n_sex), "sel_with_another_gear", paste0("extra_sex_", 1:dat$n_sex),
-                     paste0("force_to_one_sex_", 1:dat$n_sex), paste0("force_class_sex_", 1:dat$n_sex))) %>%
-      bind_cols(tibble(fleet = dat$fleet_names), .) -> out$selectivity_options
-    last <- last + ncol(out$selectivity_options) - 1
 
-    ## retention options
-    out$retention_options <- matrix(ncol = dat$n_fleets, nrow = 1 + 4*dat$n_sex)
-    for(i in 1:nrow(out$retention_options)){
-      out$retention_options[i, 1:ncol(out$retention_options)] <- as.numeric(ctl[last+i, 1:ncol(out$retention_options)])
-    }
-    t(out$retention_options) %>%
-      as_tibble %>%
-      rename_all(~ c("sex_specific", paste0("type_sex_", 1:dat$n_sex), paste0("ret_flag_sex_", 1:dat$n_sex), paste0("extra_sex_", 1:dat$n_sex), paste0("est_max_sex_", 1:dat$n_sex))) %>%
-      bind_cols(tibble(fleet = dat$fleet_names), .) -> out$retention_options
-    last <- last + ncol(out$retention_options) - 1
-
-    # selectivity pars
-    ### number of pars per selectivity type
-    tibble(type = 0:11,
-           n_pars = c(dat$n_size_bins, dat$n_size_bins, 2, 2, 3, 0, 0, 4, 2, NA, 1, NA)) -> sel_types
-    ### get number of expected selectivity pars
-    out$selectivity_options %>%
-      dplyr::select(fleet, sex_specific, grep("type", names(.))) %>%
-      pivot_longer(3:ncol(.), names_to = "sex", values_to = "type") %>%
-      mutate(sex = gsub("type_sex_", "", sex)) %>% arrange(sex) %>%
-      left_join(out$selectivity_options %>%
-                  dplyr::select(fleet, grep("extra", names(.))) %>%
-                  pivot_longer(2:ncol(.), names_to = "sex", values_to = "extra") %>%
-                  mutate(sex = gsub("extra_sex_", "", sex)) %>% arrange(sex), by = join_by(fleet, sex)) %>%
-      left_join(sel_types, by = join_by(type)) %>%
-      # add extra pars for spline knots??
-      # remove parameters when selectivity isn't sex specific
-      mutate(n_pars = ifelse(is.na(n_pars) & type == 9, extra, n_pars),
-             n_pars = ifelse(sex > 1, sex_specific * (n_pars + extra), n_pars + extra)) %>%
-      filter(n_pars != 0) -> sel_tmp
-
-    ### read selectivity pars
-    sel_pars <- list()
-    for(i in 1:nrow(sel_tmp)){
-      if(sel_tmp$type[i] == 0) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_class_", 1:dat$n_size_bins)) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
+    sel_pars <- list(); ret_pars <- list()
+    for(it in 1:2){
+      for(h in 1:dat$n_sex){
+        for(k in 1:dat$n_fleets){
+          ipnt <- (it - 1) * dat$n_sex + h
+          np <- n_par_selex(slx_type[ipnt, k], slx_extra[ipnt, k], dat$n_size_bins)
+          bsex <- slx_bsex[it, k]
+          if(np > 0 & (bsex == 1 | h == 1)){
+            base <- if(it == 1) paste0("sel_fleet_", k, "_sex_", h) else paste0("ret_fleet_", k, "_sex_", h)
+            nm <- paste0(base, "_par_", 1:np)
+            tmp <- read_main_extra(nm, blocks_per_group, n_env_par, legacy_cols = FALSE)
+            if(it == 1){ sel_pars[[base]] <- list(main = tmp$main, extra = tmp$extra) }
+            else { ret_pars[[base]] <- list(main = tmp$main, extra = tmp$extra) }
           }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 2) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_base_logistic_", c("mean", "cv"))) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 3) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_base_logistic_", c("sel50", "sel95"))) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 8) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = ifelse(sel_tmp$extra[i] == 0,
-                              paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_des_logistic_", c("sel50", "sel95")),
-                              c(paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_des_logistic_", c("sel50", "sel95")),
-                                paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_extra_par_", 1:sel_tmp$extra[i] )))) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # sel pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 10) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_des_logistic_mean")) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
         }
       }
     }
-    names(sel_pars) <- sel_tmp %>%
-      mutate(name = paste0(fleet, "_sex_", sex)) %>% pull(name)
-
-    # retention pars
-    out$retention_options %>%
-      dplyr::select(fleet, sex_specific, grep("type", names(.))) %>%
-      pivot_longer(3:ncol(.), names_to = "sex", values_to = "type") %>%
-      mutate(sex = gsub("type_sex_", "", sex)) %>% arrange(sex) %>%
-      left_join(out$retention_options %>%
-                  dplyr::select(fleet, grep("extra", names(.))) %>%
-                  pivot_longer(2:ncol(.), names_to = "sex", values_to = "extra") %>%
-                  mutate(sex = gsub("extra_sex_", "", sex)) %>% arrange(sex), by = join_by(fleet, sex)) %>%
-      left_join(sel_types, by = join_by(type)) %>%
-      # add extra pars for spline knots??
-      # remove parameters when selectivity isn't sex specific
-      mutate(n_pars = ifelse(is.na(n_pars) & type == 9, extra, n_pars),
-             n_pars = ifelse(sex > 1, sex_specific * n_pars, n_pars)) %>%
-      filter(n_pars != 0) -> ret_tmp
-
-    ### read retention pars
-    ret_pars <- list()
-    for(i in 1:nrow(ret_tmp)){
-      if(ret_tmp$type[i] == 0) {
-        # ret pars main
-        ret_pars[[i]] <- list()
-        ret_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(ret_tmp[i,"n_pars"]))
-        for(j in 1:nrow(ret_pars[[i]]$main)) {
-          ret_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(ret_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", ret_tmp$fleet[i], "_sex_", ret_tmp$sex[i], "_class_", 1:dat$n_size_bins)) -> ret_pars[[i]]$main
-        last <- last + nrow(ret_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) == 0){ret_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          ret_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          ret_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            ret_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(ret_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> ret_pars[[i]]$extra
-          last <- last + nrow(ret_pars[[i]]$extra)
-        }
-      }
-      if(ret_tmp$type[i] == 2) {
-        # ret pars main
-        ret_pars[[i]] <- list()
-        ret_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(ret_tmp[i,"n_pars"]))
-        for(j in 1:nrow(ret_pars[[i]]$main)) {
-          ret_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(ret_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", ret_tmp$fleet[i], "_sex_", ret_tmp$sex[i], "_base_logistic_", c("mean", "cv"))) -> ret_pars[[i]]$main
-        last <- last + nrow(ret_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) == 0){ret_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          ret_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          ret_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(ret_pars[[i]]$extra)) {
-            ret_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(ret_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> ret_pars[[i]]$extra
-          last <- last + nrow(ret_pars[[i]]$extra)
-        }
-      }
-      if(ret_tmp$type[i] == 3) {
-        # ret pars main
-        ret_pars[[i]] <- list()
-        ret_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(ret_tmp[i,"n_pars"]))
-        for(j in 1:nrow(ret_pars[[i]]$main)) {
-          ret_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(ret_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", ret_tmp$fleet[i], "_sex_", ret_tmp$sex[i], "_base_logistic_", c("ret50", "ret95"))) -> ret_pars[[i]]$main
-        last <- last + nrow(ret_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) == 0){ret_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          ret_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          ret_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(ret_pars[[i]]$extra)) {
-            ret_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(ret_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> ret_pars[[i]]$extra
-          last <- last + nrow(ret_pars[[i]]$extra)
-        }
-      }
-    }
-    names(ret_pars) <- ret_tmp %>%
-      mutate(name = paste0(fleet, "_sex_", sex)) %>% pull(name)
-
-    # write to out
     out$selectivity_pars <- sel_pars
     out$retention_pars <- ret_pars
 
-    # catchability controls ----
-
-    out$catchability_options <- matrix(nrow = length(unique(dat$index$series)), ncol = 10)
-    for(i in 1:nrow(out$catchability_options)){
-      out$catchability_options[i, 1:10] <- as.numeric(ctl[last+i, 1:10])
+    if(any(slx_type == 9) | any(slx_type == 12)) {
+      warning("gmacs_read_ctl: cubic-spline selectivity (types 9/12) detected -- knot vs. value parameters are not distinguished in the output, only their combined count.")
     }
-    as_tibble(out$catchability_options) %>%
-      rename_all(~c("analytic", "lambda", "emphasis", "mirror", "block", "env_l", "env_vr", "rw", "rw_blk", "sigma_rw")) %>%
-      bind_cols(tibble(index_series = unique(dat$index$series)), .) -> out$catchability_options
-    last <- last + nrow(out$catchability_options)
-
-    q_pars <- list()
-    # main pars
-    q_pars$main <- matrix(ncol = 7, nrow = filter(out$catchability_options, mirror == 0) %>% nrow)
-    for(i in 1:nrow(out$catchability_options)){
-      # q pars main
-      q_pars$main[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
-    }
-    as_tibble(q_pars$main) %>%
-      rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-      mutate(par = paste0("survey_q_", filter(out$catchability_options, mirror == 0)$index_series)) -> q_pars$main
-    last <- last + nrow(q_pars$main)
-    # extra pars
-    if(filter(out$catchability_options, block > 0) %>% nrow(.) == 0) {q_pars$extra <- NULL} else {stop("Can't yet read extra catchability pars")}
-    # write to out
-    out$catchability_pars <- q_pars
-
-    # additional cv ----
-
-    out$additional_cv_options <- matrix(nrow = length(unique(dat$index$series)), ncol = 7)
-    for(i in 1:nrow(out$additional_cv_options)){
-      out$additional_cv_options[i, 1:7] <- as.numeric(ctl[last+i, 1:7])
-    }
-    as_tibble(out$additional_cv_options) %>%
-      rename_all(~c("mirror", "block", "env_l", "env_vr", "rw", "rw_blk", "sigma_rw")) %>%
-      bind_cols(tibble(index_series = unique(dat$index$series)), .) -> out$additional_cv_options
-    last <- last + nrow(out$additional_cv_options)
-
-    addcv_pars <- list()
-    # main pars
-    addcv_pars$main <- matrix(ncol = 7, nrow = filter(out$additional_cv_options, mirror == 0) %>% nrow)
-    for(i in 1:nrow(addcv_pars$main)){
-      # addcv pars main
-      addcv_pars$main[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
-    }
-    as_tibble(addcv_pars$main) %>%
-      rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-      mutate(par = paste0("add_cv_", filter(out$additional_cv_options, mirror == 0)$index_series)) -> addcv_pars$main
-    last <- last + nrow(addcv_pars$main)
-    # extra pars
-    if(filter(out$catchability_options, block > 0) %>% nrow(.) == 0) {addcv_pars$extra <- NULL} else {stop("Can't yet read extra catchability pars")}
-    # write to out
-    out$additional_cv_pars <- addcv_pars
-
-    # fishing mortality controls ----
-
-    out$fishing_mortality_options <- matrix(nrow = dat$n_fleets, ncol = 12)
-    for(i in 1:nrow(out$fishing_mortality_options)){
-      out$fishing_mortality_options[i, 1:12] <- as.numeric(ctl[last + i, 1:12])
-    }
-    as_tibble(out$fishing_mortality_options) %>%
-      rename_all(~c("init_sex_1_F", "init_sex_2_F", "pen_sd_sex_1", "pen_sd_sex_2", "phz_mean_F_sex_1", "phz_mean_F_sex_2", "lower_mean_F", "upper_mean_F",
-                    "lower_ann_F_sex_1", "upper_ann_F_sex_1", "lower_ann_F_sex_2", "upper_ann_F_sex_2")) %>%
-      bind_cols(tibble(index_series = length(unique(dat$index$series))), .) -> out$fishing_mortality_options
-    last <- last + nrow(out$fishing_mortality_options)
-
-    # size composition controls ----
-
-    out$size_composition_options <- matrix(ncol = dat$n_size_series, nrow = 8)
-    for(i in 1:nrow(out$size_composition_options)){
-      out$size_composition_options[i, 1:ncol(out$size_composition_options)] <- as.numeric(ctl[last + i, 1:ncol(out$size_composition_options)])
-    }
-    t(out$size_composition_options) %>%
-      as_tibble() %>%
-      rename_all(~c("lik_type", "tail_compression", "pmin", "aggregator_code", "prediction_type", "lambda_sample_size", "lambda", "survey_q")) %>%
-      bind_cols(dat$size_comp %>%
-                  distinct(org_series, fleet, sex, shell, maturity, type) %>%
-                  transmute(fleet = dat$fleet_names[fleet], sex, shell, maturity, type), .) -> out$size_composition_options
-    last <- last + 8
-
-    # dispersion pars
-    comp_pars <- matrix(nrow = max(out$size_composition_options$aggregator_code), ncol = 7)
-    for(i in 1:nrow(comp_pars)){
-      comp_pars[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
-    }
-    as_tibble(comp_pars) %>%
-      rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-      mutate(par = paste0("overdispersion_for_size_comp_", 1:max(out$size_composition_options$aggregator_code))) -> out$size_composition_pars
-    last <- last + nrow(out$size_composition_pars)
-
-    # emphasis factors ----
-
-    ## tagging data
-    out$emphasis_tagging <- as.numeric(ctl[last + 1, 1]);last <- last + 1
-    ## catch data
-    out$emphasis_catch <- as.numeric(ctl[last + 1, 1:dat$n_catch_series]);last <- last + 1
-    ## weights for penalties
-    out$fishing_mortality_pen <- matrix(nrow = dat$n_fleets, ncol = 4)
-    for(i in 1:dat$n_fleets) {
-      out$fishing_mortality_pen[i, 1:4] <- as.numeric(ctl[last+i, 1:4])
-    }
-    as_tibble(out$fishing_mortality_pen) %>%
-      rename_all(~c("mean_sex_1_fdevs", "mean_sex_2_fdevs", "ann_sex_1_fdevs", "ann_sex_2_fdevs")) %>%
-      bind_cols(tibble(fleet = dat$fleet_names), .) -> out$fishing_mortality_pen
-    last <- last + nrow(out$fishing_mortality_pen)
-    ## emphasis factors
-    out$emphasis_factors <- NULL
-    for(i in 1:13) {
-      out$emphasis_factors[i] <- as.numeric(ctl[last+i, 1])
-    }
-    tibble(penalty = c("log_fdev", "mean_F", "not_used", "not_used", "not_used", "rec_dev_smoothness", "mean_sex_ratio",
-                       "molt_prob_smoothness", "selex_smoothness", "init_n_smoothness", "ann_fdevs_sex_1", "ann_fdevs_sex_2", "dev_pars"),
-           emphasis = out$emphasis_factors) -> out$emphasis_factors
-    last <- last + 13
-
-    # eof ----
-
-    if(as.numeric(ctl[last+1, 1]) == 9999){return(out)} else{stop("end of file not correct, debug")}
-
-  }
-  if(version %in% c("2.20.16", "2.20.17", "2.20.19", "2.20.20")){
-    # setup ----
-
-    # Suppress the NA message in the coercion to double
-    options(warn = -1)
-
-    # read text file
-    ctl <- read.delim(ctl_file, sep = "", header = F, col.names = c(1:1000), fill = T, na.strings = "",
-                      colClasses = "character", comment.char = "#")
-    dat <- gmacs_read_dat(dat_file) # read data file for sex, shell, fleet information
-    # create out object
-    out <- list()
-    last <- 0
-
-    # block structure ----
-
-    n_block_groups <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    blocks_per_group <- NULL
-    for(i in 1:n_block_groups){
-      blocks_per_group[i] <- as.numeric(ctl[last + i, 1])
-    }; last <- last + n_block_groups
-    blocks <- matrix(nrow = sum(blocks_per_group), ncol = 2)
-    for(i in 1:sum(blocks_per_group)){
-      blocks[i,1:2] <- as.numeric(ctl[last + i, 1:2])
-    }; last <- last + nrow(blocks)
-    # out
-    tibble(block_group = rep(1:n_block_groups, blocks_per_group),
-           l_blk = blocks[,1],
-           u_blk = blocks[,2]) -> out$block_structure
-
-    # other controls ----
-
-    out$first_yr_rec <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$last_yr_rec <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$terminal_molt <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$rec_phase <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$rec_sex_ratio_phase <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$init_sex_ratio <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$init_conditions_type <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$ref_size_class <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$spr_lambda <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$spr_type <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$use_yr_avg_sex_ratio <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$spr_yrs_equil <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$dev_phase <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$first_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$first_full_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$last_full_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    out$last_bias_correction <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-
-    # thetas ----
-
-    if(out$init_conditions_type == 2){
-      tmp <- matrix(nrow = 3 + (2 * dat$n_sex) + 3 + (dat$n_sex * dat$n_shell * dat$n_maturity * dat$n_size_bins), ncol = 7)
-      for(i in 1:nrow(tmp)) {
-        tmp[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
-      }
-
-      as_tibble(tmp) %>%
-        rename_all(~c("initial", "lower_bound", "upper_bound", "phase", "prior_type", "prior_1", "prior_2")) %>%
-        mutate(parameter = c("log_R0", "log_Rini", "log_Rbar",
-                             expand_grid(sex = 1:dat$n_sex, prefix = c("rec_a_sex_", "rec_b_sex_")) %>%
-                               mutate(par = paste0(prefix, sex)) %>%
-                               pull(par),
-                             "log_sigmaR", "steepness", "rho",
-                             expand_grid(prefix = "scaled_log_N_dev",
-                                         sex = paste0("_sex_", 1:dat$n_sex),
-                                         maturity = paste0("_maturity_", 1:dat$n_maturity),
-                                         shell = paste0("_shell_", 1:dat$n_shell),
-                                         class = paste0("_class_", 1:dat$n_size_bins)) %>%
-                               mutate(par = paste0(prefix, sex, shell, maturity, class)) %>%
-                               pull(par) )) -> out$thetas
-    }
-    if(out$init_conditions_type == 3){
-      tmp <- matrix(nrow = 3 + (2 * dat$n_sex) + 3 + (dat$n_sex * dat$n_shell * dat$n_maturity * dat$n_size_bins - 1), ncol = 7)
-      for(i in 1:nrow(tmp)) {
-        tmp[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
-      }
-
-      as_tibble(tmp) %>%
-        rename_all(~c("initial", "lower_bound", "upper_bound", "phase", "prior_type", "prior_1", "prior_2")) %>%
-        mutate(parameter = c("log_R0", "log_Rini", "log_Rbar",
-                             expand_grid(sex = 1:dat$n_sex, prefix = c("rec_a_sex_", "rec_b_sex_")) %>%
-                               mutate(par = paste0(prefix, sex)) %>%
-                               pull(par),
-                             "log_sigmaR", "steepness", "rho",
-                             expand_grid(prefix = "scaled_log_N_dev",
-                                         sex = paste0("_sex_", 1:dat$n_sex),
-                                         maturity = paste0("_maturity_", 1:dat$n_maturity),
-                                         shell = paste0("_shell_", 1:dat$n_shell),
-                                         class = paste0("_class_", 1:dat$n_size_bins)) %>%
-                               mutate(par = paste0(prefix, sex, shell, maturity, class)) %>%
-                               pull(par) %>% .[-out$ref_size_class])) -> out$thetas
-    }
-    last <- last + nrow(tmp)
-
-    # allometry, maturity, legal ----
-
-    ## allometry
-    out$allometry_type <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-    if(out$allometry_type == 2) {
-      tmp <- matrix(ncol = dat$n_size_bins, nrow = dat$n_sex)
-      for(i in 1:nrow(tmp)) {
-        tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
-      }
-
-      as_tibble(tmp) %>%
-        rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-        mutate(sex = paste0("sex_", 1:dat$n_sex)) %>%
-        pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "wt") %>%
-        mutate(size = as.numeric(size)) -> out$allometry
-      last <- last + nrow(tmp)
-    }
-    if(out$allometry_type == 3) {
-      out$allometry <- list()
-      for(i in 1:dat$n_sex){
-        out$allometry[[i]] <- matrix(ncol = dat$n_size_bins, nrow = length(dat$start_year:dat$terminal_year)+1)
-        for(j in 1:nrow(out$allometry[[i]])) {
-          out$allometry[[i]][j, 1:ncol(out$allometry[[i]])] <- as.numeric(ctl[last + j, 1:ncol(out$allometry[[i]])])
-        }
-        out$allometry[[i]] %>%
-          as_tibble() %>%
-          rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-          bind_cols(tibble(year = c(dat$start_year:(dat$terminal_year+1))), .) -> out$allometry[[i]]
-        last <- last + nrow(out$allometry[[i]])
-
-      }
-      names(out$allometry) <- paste0("sex_", 1:dat$n_sex)
-
-    }
-
-
-    ## maturity
-    tmp <- matrix(ncol = dat$n_size_bins, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
-    }
-    as_tibble(tmp) %>%
-      rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-      mutate(sex = paste0("sex_", 1:dat$n_sex)) %>%
-      pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "maturity") %>%
-      mutate(size = as.numeric(size)) -> out$maturity
-    last <- last + nrow(tmp)
-
-    ## legal status
-    tmp <- matrix(ncol = dat$n_size_bins, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
-    }
-    as_tibble(tmp) %>%
-      rename_all(~as.character(dat$size_bins[-length(dat$size_bins)])) %>%
-      mutate(sex = paste0("sex_", 1:dat$n_sex)) %>%
-      pivot_longer(1:(ncol(.)-1), names_to = "size", values_to = "legal") %>%
-      mutate(size = as.numeric(size)) -> out$legal_status
-    last <- last + nrow(tmp)
-
-    # growth controls ----
-
-    out$max_rec_class <- as.numeric(ctl[last + 1, 1:dat$n_sex]); last <- last + 1
-    out$functional_maturity <- as.numeric(ctl[last + 1, 1]); last <- last + 1
-
-    ## growth setup
-    tmp <- matrix(ncol = 3, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
-    }
-    as_tibble(tmp) %>%
-      rename_all(~c("growth_mat_type", "growth_inc_type", "block_group")) %>%
-      mutate(sex = 1:dat$n_sex) %>%
-      dplyr::select(4, 1:3) -> out$growth_options; last <- last + nrow(tmp)
-
-    ## molt probability setup
-    tmp <- matrix(ncol = 2, nrow = dat$n_sex)
-    for(i in 1:nrow(tmp)) {
-      tmp[i, 1:ncol(tmp)] <- as.numeric(ctl[last + i, 1:ncol(tmp)])
-    }
-    as_tibble(tmp) %>%
-      rename_all(~c("molt_prob_type", "block_group")) %>%
-      mutate(sex = 1:dat$n_sex) %>%
-      dplyr::select(3, 1:2) -> out$molt_probability_options; last <- last + nrow(tmp)
-
-    ## growth pars
-    ### number of pars per growth type
-    tibble(growth_inc_type = 1:4,
-           n_pars = c(3, dat$n_size_bins+1, dat$n_size_bins+1, 2)) -> growth_types
-    ### get number of expected growth pars
-    out$growth_options %>%
-      left_join(growth_types, by = join_by(growth_inc_type)) -> growth_tmp
-    ### read growth pars
-    growth_pars <- list()
-    for(i in 1:nrow(growth_tmp)){
-      if(growth_tmp$growth_inc_type[i] < 0) {break}
-      if(growth_tmp$growth_inc_type[i] == 1) {
-        # growth pars main
-        growth_pars[[i]] <- list()
-        growth_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(growth_tmp[i,5]))
-        for(j in 1:nrow(growth_pars[[i]]$main)) {
-          growth_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(growth_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = c(paste0(c("alpha_sex_", "beta_sex_"), i), paste0("gscale_sex_", i))) -> growth_pars[[i]]$main
-        last <- last + nrow(growth_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) == 0){growth_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          growth_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          growth_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(growth_pars[[i]]$extra)) {
-            growth_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(growth_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> growth_pars[[i]]$extra
-          last <- last + nrow(growth_pars[[i]]$extra)
-        }
-      }
-      if(growth_tmp$growth_inc_type[i] == 3) {
-        # growth pars main
-        growth_pars[[i]] <- list()
-        growth_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(growth_tmp[i,5]))
-        for(j in 1:nrow(growth_pars[[i]]$main)) {
-          growth_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(growth_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = c(paste0("molt_increment_base_sex_", i, "_class_", 1:dat$n_size_bins), paste0("gscale_base_sex_", i))) -> growth_pars[[i]]$main
-        last <- last + nrow(growth_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) == 0){growth_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(growth_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          growth_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          growth_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(growth_pars[[i]]$extra)) {
-            growth_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(growth_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> growth_pars[[i]]$extra
-          last <- last + nrow(growth_pars[[i]]$extra)
-        }
-      }
-
-    }
-    if(length(growth_pars) > 0) { names(growth_pars) <- paste0("sex_", 1:dat$n_sex) }
-
-    ## molt pars
-    tibble(molt_prob_type = 0:3,
-           n_pars = c(NA, 0, 2, NA)) -> molt_types
-    ### get number of expected growth pars
-    out$molt_probability_options %>%
-      left_join(molt_types, by = join_by(molt_prob_type)) -> molt_tmp
-    ### read molt pars
-    molt_pars <- list()
-    for(i in 1:nrow(molt_tmp)){
-      if(molt_tmp$molt_prob_type[i] == 1) {
-        molt_pars[[i]] <- list()
-        molt_pars[[i]]$main <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, block = NA,
-                                      blk_fn = NA, env_l = NA, env_vr = NA, rw = NA, rw_blk = NA, rw_sigma = NA)[-1,]
-        molt_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]
-      }
-      if(molt_tmp$molt_prob_type[i] == 2) {
-        # growth pars main
-        molt_pars[[i]] <- list()
-        molt_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(molt_tmp[i,4]))
-        for(j in 1:nrow(molt_pars[[i]]$main)) {
-          molt_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(molt_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = c(paste0("molt_probability_mu_base_sex_", i), paste0("molt_probability_cv_base_sex_", i) )) -> molt_pars[[i]]$main
-        last <- last + nrow(molt_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(molt_pars[[i]]$main, block != 0)) == 0){molt_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(molt_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          molt_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          molt_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(molt_pars[[i]]$extra)) {
-            molt_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(molt_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> molt_pars[[i]]$extra
-          last <- last + nrow(molt_pars[[i]]$extra)
-        }
-      }
-    }
-    names(molt_pars) <- paste0("sex_", 1:dat$n_sex)
-
-    # custom growth matrix
-    out$growth_matrix <- list()
-    for(i in 1:nrow(growth_tmp)){
-      if(growth_tmp$growth_mat_type[i] == 1){
-        out$growth_matrix[[i]] <- matrix(ncol = dat$n_size_bins, nrow = dat$n_size_bins)
-        for(j in 1:nrow(out$growth_matrix[[i]] )) {
-          out$growth_matrix[[i]][j, 1:ncol(out$growth_matrix[[i]])] <- as.numeric(ctl[last + j, 1:ncol(out$growth_matrix[[i]])])
-        }
-        names(out$growth_matrix)[i] <- paste0("sex_", i)
-        last <- last + nrow(out$growth_matrix[[i]])
-      }
-    }
-    # null if no custom growth matrix
-    if(length(out$growth_matrix) == 0) {out$growth_matrix <- NULL}
-
-    ### write to out
-    out$growth_pars <- growth_pars
-    out$molt_probability_pars <- molt_pars
-
-    # natural mortality controls ----
-
-    ## options
-    out$natural_mortality_options <- matrix(ncol = 13, nrow = dat$n_sex * dat$n_maturity)
-    for(i in 1:nrow(out$natural_mortality_options)){
-      out$natural_mortality_options[i, 1:13] <- as.numeric(ctl[last + i, 1:13])
-    }
-    as_tibble(out$natural_mortality_options) %>%
-      rename_all(~c("relative", "type", "extra", "brkpts", "mirror", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "sigma_rw", "mirror_rw")) -> out$natural_mortality_options
-    last <- last + nrow(out$natural_mortality_options)
-    ## brkpts
-    out$natural_mortality_brkpts <- list()
-    for(i in 1:nrow(out$natural_mortality_options)){
-      if(out$natural_mortality_options$brkpts[i] > 0){
-        out$natural_mortality_brkpts[[i]] <- vector()
-        out$natural_mortality_brkpts[[i]][1:out$natural_mortality_options$brkpts] <- as.numeric(ctl[last + i, 1:out$natural_mortality_options$brkpts])
-        names(out$natural_mortality_brkpts)[i] <- paste0("sex_", i, "_maturity_", i)
-      }
-    }
-    if(length(out$natural_mortality_brkpts) == 0) {out$natural_mortality_brkpts <- NULL}
-    last <- last + length(out$natural_mortality_brkpts)
-
-    ## types of natural morality
-    tibble(type = 0:1,
-           n_pars = c(1, NA)) -> nat_m_types
-    ## get number of expected pars
-    out$natural_mortality_options %>%
-      left_join(nat_m_types, by = join_by(type)) %>%
-      mutate(n_pars = n_pars + brkpts) %>%
-      mutate(sex_mat = expand_grid(sex = 1:dat$n_sex, mat = 1:dat$n_maturity) %>%
-               mutate(sex_mat = paste0("sex_", sex, "_maturity_", mat)) %>% pull(sex_mat)) -> nat_m_tmp
-
-    nat_m_pars <- list()
-    for(i in 1:nrow(out$natural_mortality_options)){
-      nat_m_pars[[i]] <- list()
-      if(nat_m_tmp$type[i] == 0){
-        nat_m_pars[[i]]$main <- matrix(ncol = 7, nrow = nat_m_tmp$n_pars[i])
-        for(j in 1:nrow(nat_m_pars[[i]]$main)) {
-          nat_m_pars[[i]]$main[j,] <- as.numeric(ctl[last+j, 1:7])
-        }
-
-        as_tibble(nat_m_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-          mutate(par = ifelse(nat_m_tmp$brkpts[i] == 0,
-                              paste0("M_base_", nat_m_tmp$sex_mat[i]),
-                              c(paste0("M_base_", nat_m_tmp$sex_mat[i]),
-                                paste0("M_base_", nat_m_tmp$sex_mat[i], "_brk_", 1:nat_m_tmp$brkpts[i])))) -> nat_m_pars[[i]]$main
-        last <- last + nrow(nat_m_pars[[i]]$main)
-        if(nat_m_tmp$block[i] == 0) {nat_m_pars[[i]]$extra <- nat_m_pars[[i]]$main %>% dplyr::slice(-1:-nrow(.)) }
-        if(nat_m_tmp$block[i] > 0) {
-          # get names (and number) of extra pars
-          nat_m_pars[[i]]$main %>%
-            mutate(n_blocks = blocks_per_group[nat_m_tmp$block[i]]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-          nat_m_pars[[i]]$extra <- matrix(ncol = 7, nrow = length(extra_pars))
-          for(j in 1:nrow(nat_m_pars[[i]]$extra)) {
-            nat_m_pars[[i]]$extra[j, 1:7] <- as.numeric(ctl[last + j, 1:7])
-          }
-          as_tibble(nat_m_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-            mutate(par = extra_pars) -> nat_m_pars[[i]]$extra
-          last <- last + nrow(nat_m_pars[[i]]$extra)
-        }
-      }
-    }
-    # rename list
-    names(nat_m_pars) <- nat_m_tmp$sex_mat
-    # write to out object
-    out$natural_mortality_pars <- nat_m_pars
-
-    # selectivity controls ----
-
-    ## selex options
-    out$selectivity_options <- matrix(ncol = dat$n_fleets, nrow = 2 + 4*dat$n_sex)
-    for(i in 1:nrow(out$selectivity_options)){
-      out$selectivity_options[i, 1:ncol(out$selectivity_options)] <- as.numeric(ctl[last+i, 1:ncol(out$selectivity_options)])
-    }
-    t(out$selectivity_options) %>%
-      as_tibble %>%
-      rename_all(~ c("sex_specific", paste0("type_sex_", 1:dat$n_sex), "sel_with_another_gear", paste0("extra_sex_", 1:dat$n_sex),
-                     paste0("force_to_one_sex_", 1:dat$n_sex), paste0("force_class_sex_", 1:dat$n_sex))) %>%
-      bind_cols(tibble(fleet = dat$fleet_names), .) -> out$selectivity_options
-    last <- last + ncol(out$selectivity_options) - 1
-
-    ## retention options
-    out$retention_options <- matrix(ncol = dat$n_fleets, nrow = 1 + 4*dat$n_sex)
-    for(i in 1:nrow(out$retention_options)){
-      out$retention_options[i, 1:ncol(out$retention_options)] <- as.numeric(ctl[last+i, 1:ncol(out$retention_options)])
-    }
-    t(out$retention_options) %>%
-      as_tibble %>%
-      rename_all(~ c("sex_specific", paste0("type_sex_", 1:dat$n_sex), paste0("ret_flag_sex_", 1:dat$n_sex), paste0("extra_sex_", 1:dat$n_sex), paste0("est_max_sex_", 1:dat$n_sex))) %>%
-      bind_cols(tibble(fleet = dat$fleet_names), .) -> out$retention_options
-    last <- last + ncol(out$retention_options) - 1
-
-    # selectivity pars
-    ### number of pars per selectivity type
-    tibble(type = 0:11,
-           n_pars = c(dat$n_size_bins, dat$n_size_bins, 2, 2, 3, 0, 0, 4, 2, NA, 1, NA)) -> sel_types
-    ### get number of expected selectivity pars
-    out$selectivity_options %>%
-      dplyr::select(fleet, sex_specific, grep("type", names(.))) %>%
-      pivot_longer(3:ncol(.), names_to = "sex", values_to = "type") %>%
-      mutate(sex = gsub("type_sex_", "", sex)) %>% arrange(sex) %>%
-      left_join(out$selectivity_options %>%
-                  dplyr::select(fleet, grep("extra", names(.))) %>%
-                  pivot_longer(2:ncol(.), names_to = "sex", values_to = "extra") %>%
-                  mutate(sex = gsub("extra_sex_", "", sex)) %>% arrange(sex), by = join_by(fleet, sex)) %>%
-      left_join(sel_types, by = join_by(type)) %>%
-      # add extra pars for spline knots??
-      # remove parameters when selectivity isn't sex specific
-      mutate(n_pars = ifelse(is.na(n_pars) & type == 9, extra, n_pars),
-             n_pars = ifelse(sex > 1, sex_specific * (n_pars + extra), n_pars + extra)) %>%
-      filter(n_pars != 0) -> sel_tmp
-
-    ### read selectivity pars
-    sel_pars <- list()
-    for(i in 1:nrow(sel_tmp)){
-      if(sel_tmp$type[i] == 0) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_class_", 1:dat$n_size_bins)) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 2) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_base_logistic_", c("mean", "cv"))) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 3) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_base_logistic_", c("sel50", "sel95"))) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 8) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = ifelse(sel_tmp$extra[i] == 0,
-                              paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_des_logistic_", c("sel50", "sel95")),
-                              c(paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_des_logistic_", c("sel50", "sel95")),
-                                paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_extra_par_", 1:sel_tmp$extra[i] )))) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # sel pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-      if(sel_tmp$type[i] == 10) {
-        # sel pars main
-        sel_pars[[i]] <- list()
-        sel_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(sel_tmp[i,"n_pars"]))
-        for(j in 1:nrow(sel_pars[[i]]$main)) {
-          sel_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(sel_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", sel_tmp$fleet[i], "_sex_", sel_tmp$sex[i], "_des_logistic_mean")) -> sel_pars[[i]]$main
-        last <- last + nrow(sel_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) == 0){sel_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(sel_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          sel_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          sel_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            sel_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(sel_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> sel_pars[[i]]$extra
-          last <- last + nrow(sel_pars[[i]]$extra)
-        }
-      }
-    }
-    names(sel_pars) <- sel_tmp %>%
-      mutate(name = paste0(fleet, "_sex_", sex)) %>% pull(name)
-
-    # retention pars
-    out$retention_options %>%
-      dplyr::select(fleet, sex_specific, grep("type", names(.))) %>%
-      pivot_longer(3:ncol(.), names_to = "sex", values_to = "type") %>%
-      mutate(sex = gsub("type_sex_", "", sex)) %>% arrange(sex) %>%
-      left_join(out$retention_options %>%
-                  dplyr::select(fleet, grep("extra", names(.))) %>%
-                  pivot_longer(2:ncol(.), names_to = "sex", values_to = "extra") %>%
-                  mutate(sex = gsub("extra_sex_", "", sex)) %>% arrange(sex), by = join_by(fleet, sex)) %>%
-      left_join(sel_types, by = join_by(type)) %>%
-      # add extra pars for spline knots??
-      # remove parameters when selectivity isn't sex specific
-      mutate(n_pars = ifelse(is.na(n_pars) & type == 9, extra, n_pars),
-             n_pars = ifelse(sex > 1, sex_specific * n_pars, n_pars)) %>%
-      filter(n_pars != 0) -> ret_tmp
-
-    ### read retention pars
-    ret_pars <- list()
-    for(i in 1:nrow(ret_tmp)){
-      if(ret_tmp$type[i] == 0) {
-        # ret pars main
-        ret_pars[[i]] <- list()
-        ret_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(ret_tmp[i,"n_pars"]))
-        for(j in 1:nrow(ret_pars[[i]]$main)) {
-          ret_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(ret_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", ret_tmp$fleet[i], "_sex_", ret_tmp$sex[i], "_class_", 1:dat$n_size_bins)) -> ret_pars[[i]]$main
-        last <- last + nrow(ret_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) == 0){ret_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          ret_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          ret_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(sel_pars[[i]]$extra)) {
-            ret_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(ret_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> ret_pars[[i]]$extra
-          last <- last + nrow(ret_pars[[i]]$extra)
-        }
-      }
-      if(ret_tmp$type[i] == 2) {
-        # ret pars main
-        ret_pars[[i]] <- list()
-        ret_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(ret_tmp[i,"n_pars"]))
-        for(j in 1:nrow(ret_pars[[i]]$main)) {
-          ret_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(ret_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", ret_tmp$fleet[i], "_sex_", ret_tmp$sex[i], "_base_logistic_", c("mean", "cv"))) -> ret_pars[[i]]$main
-        last <- last + nrow(ret_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) == 0){ret_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          ret_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          ret_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(ret_pars[[i]]$extra)) {
-            ret_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(ret_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> ret_pars[[i]]$extra
-          last <- last + nrow(ret_pars[[i]]$extra)
-        }
-      }
-      if(ret_tmp$type[i] == 3) {
-        # ret pars main
-        ret_pars[[i]] <- list()
-        ret_pars[[i]]$main <- matrix(ncol = 14, nrow = as.numeric(ret_tmp[i,"n_pars"]))
-        for(j in 1:nrow(ret_pars[[i]]$main)) {
-          ret_pars[[i]]$main[j, 1:14] <- as.numeric(ctl[last + j, 1:14])
-        }
-        as_tibble(ret_pars[[i]]$main) %>%
-          rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "block", "blk_fn", "env_l", "env_vr", "rw", "rw_blk", "rw_sigma")) %>%
-          mutate(par = paste0("sel_", ret_tmp$fleet[i], "_sex_", ret_tmp$sex[i], "_base_logistic_", c("ret50", "ret95"))) -> ret_pars[[i]]$main
-        last <- last + nrow(ret_pars[[i]]$main)
-        # growth pars extra
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) == 0){ret_pars[[i]]$extra <- tibble(initial = NA,lower_bound = NA,upper_bound = NA, prior_type = NA, prior_1 = NA, prior_2 = NA, phase = NA, relative = NA)[-1,]}
-        if(nrow(filter(ret_pars[[i]]$main, block != 0)) > 0){
-
-          # get names (and number) of extra pars
-          ret_pars[[i]]$main %>%
-            filter(block > 0) %>%
-            mutate(n_blocks = blocks_per_group[block]) %>%
-            mutate(extra_pars = purrr::map2(par, n_blocks, function(par, n_blocks){
-              paste0(par, "_block_", 1:n_blocks)
-            })) %>% pull(extra_pars) %>%
-            unlist -> extra_pars
-
-          ret_pars[[i]]$extra <- matrix(ncol = 8, nrow = length(extra_pars))
-          for(j in 1:nrow(ret_pars[[i]]$extra)) {
-            ret_pars[[i]]$extra[j, 1:8] <- as.numeric(ctl[last + j, 1:8])
-          }
-          as_tibble(ret_pars[[i]]$extra) %>%
-            rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase", "relative")) %>%
-            mutate(par = extra_pars) -> ret_pars[[i]]$extra
-          last <- last + nrow(ret_pars[[i]]$extra)
-        }
-      }
-    }
-    names(ret_pars) <- ret_tmp %>%
-      mutate(name = paste0(fleet, "_sex_", sex)) %>% pull(name)
-
-    # write to out
-    out$selectivity_pars <- sel_pars
-    out$retention_pars <- ret_pars
 
     # catchability controls ----
 
-    out$catchability_options <- matrix(nrow = length(unique(dat$index$series)), ncol = 10)
-    for(i in 1:nrow(out$catchability_options)){
-      out$catchability_options[i, 1:10] <- as.numeric(ctl[last+i, 1:10])
-    }
-    as_tibble(out$catchability_options) %>%
+    n_surveys <- length(unique(dat$index$series))
+    q_controls <- matrix(nrow = n_surveys, ncol = 10)
+    for(i in 1:n_surveys){ q_controls[i,] <- nx(10) }
+    out$catchability_options <- as_tibble(q_controls) %>%
       rename_all(~c("analytic", "lambda", "emphasis", "mirror", "block", "env_l", "env_vr", "rw", "rw_blk", "sigma_rw")) %>%
-      bind_cols(tibble(index_series = unique(dat$index$series)), .) -> out$catchability_options
-    last <- last + nrow(out$catchability_options)
+      bind_cols(tibble(index_series = unique(dat$index$series)), .)
 
-    q_pars <- list()
-    # main pars
-    q_pars$main <- matrix(ncol = 7, nrow = filter(out$catchability_options, mirror == 0) %>% nrow)
-    for(i in 1:nrow(out$catchability_options)){
-      # q pars main
-      q_pars$main[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
+    q_par_names <- NULL
+    for(ii in 1:n_surveys){
+      if(q_controls[ii,4] == 0){
+        q_par_names <- c(q_par_names, paste0("survey_q_", ii))
+        if(q_controls[ii,5] > 0){
+          nb <- block_count(q_controls[ii,5], paste0("catchability (survey ", ii, ")"))
+          q_par_names <- c(q_par_names, paste0("survey_q_", ii, "_block_group_", q_controls[ii,5], "_block_", 1:nb))
+        }
+        if(q_controls[ii,6] != 0){
+          ne <- env_par_count(q_controls[ii,7], paste0("catchability (survey ", ii, ")"))
+          q_par_names <- c(q_par_names, paste0("survey_q_", ii, "_env_link_par_", 1:ne))
+        }
+      }
     }
-    as_tibble(q_pars$main) %>%
+    n_qpar <- length(q_par_names)
+    tmp <- matrix(nrow = n_qpar, ncol = 7)
+    for(i in 1:n_qpar){ tmp[i,] <- nx(7) }
+    out$catchability_pars <- as_tibble(tmp) %>%
       rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-      mutate(par = paste0("survey_q_", filter(out$catchability_options, mirror == 0)$index_series)) -> q_pars$main
-    last <- last + nrow(q_pars$main)
-    # extra pars
-    if(filter(out$catchability_options, block > 0) %>% nrow(.) == 0) {q_pars$extra <- NULL} else {stop("Can't yet read extra catchability pars")}
-    # write to out
-    out$catchability_pars <- q_pars
+      mutate(par = q_par_names)
 
-    # additional cv ----
+    # additional cv controls ----
 
-    out$additional_cv_options <- matrix(nrow = length(unique(dat$index$series)), ncol = 7)
-    for(i in 1:nrow(out$additional_cv_options)){
-      out$additional_cv_options[i, 1:7] <- as.numeric(ctl[last+i, 1:7])
-    }
-    as_tibble(out$additional_cv_options) %>%
+    add_cv_controls <- matrix(nrow = n_surveys, ncol = 7)
+    for(i in 1:n_surveys){ add_cv_controls[i,] <- nx(7) }
+    out$additional_cv_options <- as_tibble(add_cv_controls) %>%
       rename_all(~c("mirror", "block", "env_l", "env_vr", "rw", "rw_blk", "sigma_rw")) %>%
-      bind_cols(tibble(index_series = unique(dat$index$series)), .) -> out$additional_cv_options
-    last <- last + nrow(out$additional_cv_options)
+      bind_cols(tibble(index_series = unique(dat$index$series)), .)
 
-    addcv_pars <- list()
-    # main pars
-    addcv_pars$main <- matrix(ncol = 7, nrow = filter(out$additional_cv_options, mirror == 0) %>% nrow)
-    for(i in 1:nrow(addcv_pars$main)){
-      # addcv pars main
-      addcv_pars$main[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
+    add_cv_par_names <- NULL
+    for(ii in 1:n_surveys){
+      if(add_cv_controls[ii,1] == 0){
+        add_cv_par_names <- c(add_cv_par_names, paste0("add_cv_", ii))
+        if(add_cv_controls[ii,2] > 0){
+          nb <- block_count(add_cv_controls[ii,2], paste0("additional CV (survey ", ii, ")"))
+          add_cv_par_names <- c(add_cv_par_names, paste0("add_cv_", ii, "_block_group_", add_cv_controls[ii,2], "_block_", 1:nb))
+        }
+        if(add_cv_controls[ii,3] != 0){
+          ne <- env_par_count(add_cv_controls[ii,4], paste0("additional CV (survey ", ii, ")"))
+          add_cv_par_names <- c(add_cv_par_names, paste0("add_cv_", ii, "_env_link_par_", 1:ne))
+        }
+      }
     }
-    as_tibble(addcv_pars$main) %>%
+    n_addcv_par <- length(add_cv_par_names)
+    tmp <- matrix(nrow = n_addcv_par, ncol = 7)
+    for(i in 1:n_addcv_par){ tmp[i,] <- nx(7) }
+    out$additional_cv_pars <- as_tibble(tmp) %>%
       rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-      mutate(par = paste0("add_cv_", filter(out$additional_cv_options, mirror == 0)$index_series)) -> addcv_pars$main
-    last <- last + nrow(addcv_pars$main)
-    # extra pars
-    if(filter(out$catchability_options, block > 0) %>% nrow(.) == 0) {addcv_pars$extra <- NULL} else {stop("Can't yet read extra catchability pars")}
-    # write to out
-    out$additional_cv_pars <- addcv_pars
+      mutate(par = add_cv_par_names)
 
     # fishing mortality controls ----
 
-    out$fishing_mortality_options <- matrix(nrow = dat$n_fleets, ncol = 12)
-    for(i in 1:nrow(out$fishing_mortality_options)){
-      out$fishing_mortality_options[i, 1:12] <- as.numeric(ctl[last + i, 1:12])
-    }
-    as_tibble(out$fishing_mortality_options) %>%
-      rename_all(~c("init_sex_1_F", "init_sex_2_F", "pen_sd_sex_1", "pen_sd_sex_2", "phz_mean_F_sex_1", "phz_mean_F_sex_2", "lower_mean_F", "upper_mean_F",
-                    "lower_ann_F_sex_1", "upper_ann_F_sex_1", "lower_ann_F_sex_2", "upper_ann_F_sex_2")) %>%
-      bind_cols(tibble(index_series = length(unique(dat$index$series))), .) -> out$fishing_mortality_options
-    last <- last + nrow(out$fishing_mortality_options)
+    fm <- matrix(nrow = dat$n_fleets, ncol = 12)
+    for(i in 1:dat$n_fleets){ fm[i,] <- nx(12) }
+    out$fishing_mortality_options <- as_tibble(fm) %>%
+      rename_all(~c("init_male_f", "init_female_f", "pen_sd_early", "pen_sd_later",
+                    "phz_mean_f_male", "phz_mean_f_female", "lower_mean_f", "upper_mean_f",
+                    "lower_ann_male_f", "upper_ann_male_f", "lower_ann_female_f", "upper_ann_female_f")) %>%
+      bind_cols(tibble(fleet = dat$fleet_names), .)
 
     # size composition controls ----
 
-    out$size_composition_options <- matrix(ncol = dat$n_size_series, nrow = 8)
-    for(i in 1:nrow(out$size_composition_options)){
-      out$size_composition_options[i, 1:ncol(out$size_composition_options)] <- as.numeric(ctl[last + i, 1:ncol(out$size_composition_options)])
-    }
-    t(out$size_composition_options) %>%
-      as_tibble() %>%
-      rename_all(~c("lik_type", "tail_compression", "pmin", "aggregator_code", "prediction_type", "lambda_sample_size", "lambda", "survey_q")) %>%
-      bind_cols(dat$size_comp %>%
-                  distinct(org_series, fleet, sex, shell, maturity, type) %>%
-                  transmute(fleet = dat$fleet_names[fleet], sex, shell, maturity, type), .) -> out$size_composition_options
-    last <- last + 8
+    n_size_comps_in <- dat$n_size_series
+    size_type_in <- nx(n_size_comps_in)
+    tail_comp_in <- nx(n_size_comps_in)
+    tail_pmin_in <- nx(n_size_comps_in)
+    aggregator_in <- nx(n_size_comps_in)
+    lf_catch_in <- nx(n_size_comps_in)
+    lf_lambda_in <- nx(n_size_comps_in)
+    lf_emphasis_in <- nx(n_size_comps_in)
+    survey_for_q_in <- nx(n_size_comps_in)
 
-    # dispersion pars
-    comp_pars <- matrix(nrow = max(out$size_composition_options$aggregator_code), ncol = 7)
-    for(i in 1:nrow(comp_pars)){
-      comp_pars[i, 1:7] <- as.numeric(ctl[last + i, 1:7])
-    }
-    as_tibble(comp_pars) %>%
+    tibble(org_series = 1:n_size_comps_in, lik_type = size_type_in, tail_compression = tail_comp_in,
+           pmin = tail_pmin_in, aggregator_code = aggregator_in, prediction_type = lf_catch_in,
+           lambda_sample_size = lf_lambda_in, lambda = lf_emphasis_in, survey_q = survey_for_q_in) %>%
+      left_join(dat$size_comp %>% distinct(org_series, fleet, sex, shell, maturity, type), by = "org_series") %>%
+      dplyr::select(fleet, sex, shell, maturity, type, everything(), -org_series) -> out$size_composition_options
+
+    n_size_comps <- max(aggregator_in)
+    tmp <- matrix(nrow = n_size_comps, ncol = 7)
+    for(i in 1:n_size_comps){ tmp[i,] <- nx(7) }
+    out$size_composition_pars <- as_tibble(tmp) %>%
       rename_all(~c("initial", "lower_bound", "upper_bound", "prior_type", "prior_1", "prior_2", "phase")) %>%
-      mutate(par = paste0("overdispersion_for_size_comp_", 1:max(out$size_composition_options$aggregator_code))) -> out$size_composition_pars
-    last <- last + nrow(out$size_composition_pars)
+      mutate(par = paste0("effective_sample_size_", 1:n_size_comps))
 
-    # emphasis factors ----
+    # tagging, catch, and penalty emphasis ----
 
-    ## tagging data
-    out$emphasis_tagging <- as.numeric(ctl[last + 1, 1]);last <- last + 1
-    ## catch data
-    out$emphasis_catch <- as.numeric(ctl[last + 1, 1:dat$n_catch_series]);last <- last + 1
-    ## weights for penalties
-    out$fishing_mortality_pen <- matrix(nrow = dat$n_fleets, ncol = 4)
-    for(i in 1:dat$n_fleets) {
-      out$fishing_mortality_pen[i, 1:4] <- as.numeric(ctl[last+i, 1:4])
-    }
-    as_tibble(out$fishing_mortality_pen) %>%
-      rename_all(~c("mean_sex_1_fdevs", "mean_sex_2_fdevs", "ann_sex_1_fdevs", "ann_sex_2_fdevs")) %>%
-      bind_cols(tibble(fleet = dat$fleet_names), .) -> out$fishing_mortality_pen
-    last <- last + nrow(out$fishing_mortality_pen)
-    ## emphasis factors
-    out$emphasis_factors <- NULL
-    for(i in 1:13) {
-      out$emphasis_factors[i] <- as.numeric(ctl[last+i, 1])
-    }
-    tibble(penalty = c("log_fdev", "mean_F", "not_used", "not_used", "not_used", "rec_dev_smoothness", "mean_sex_ratio",
-                       "molt_prob_smoothness", "selex_smoothness", "init_n_smoothness", "ann_fdevs_sex_1", "ann_fdevs_sex_2", "dev_pars"),
-           emphasis = out$emphasis_factors) -> out$emphasis_factors
-    last <- last + 13
+    out$emphasis_tagging <- nx(1)
+    out$emphasis_catch <- nx(dat$n_catch_series)
+
+    fm_pen <- matrix(nrow = dat$n_fleets, ncol = 4)
+    for(i in 1:dat$n_fleets){ fm_pen[i,] <- nx(4) }
+    out$fishing_mortality_pen <- as_tibble(fm_pen) %>%
+      rename_all(~c("mean_male_fdevs", "mean_female_fdevs", "ann_male_fdevs", "ann_female_fdevs")) %>%
+      bind_cols(tibble(fleet = dat$fleet_names), .)
+
+    emphasis_factors <- nx(13)
+    out$emphasis_factors <- tibble(penalty = c("log_fdev_sum_to_zero", "mean_f_regularization", "not_used", "not_used", "not_used",
+                                               "rec_dev_smoothness", "mean_sex_ratio", "molt_prob_smoothness", "selex_smoothness",
+                                               "init_n_smoothness", "ann_fdevs_male", "ann_fdevs_female", "dev_pars"),
+                                    emphasis = emphasis_factors)
 
     # eof ----
 
-    if(as.numeric(ctl[last+1, 1]) == 9999){return(out)} else{stop("end of file not correct, debug")}
+    eof <- nx(1)
+    if(eof == 9999){return(out)} else{stop(paste0("end of file not correct (expected 9999, got ", eof, ") -- ",
+                                                    length(toks) - pos, " tokens remaining unread, debug"))}
 
+  } else {
+    stop(paste0("gmacs_read_ctl: version ", version, " is not supported. Currently only \"2.20.44\" is implemented."))
   }
 
 }
