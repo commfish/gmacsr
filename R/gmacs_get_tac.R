@@ -125,53 +125,55 @@ gmacs_get_tac <- function(all_out = NULL, file = NULL, model_name = NULL, versio
             pull(estimate)
           # survey slx
           nmfs_slx_m <- gmacs_get_slx(list(all_out)) %>%
-            filter(fleet == "NMFS_Trawl", year == max(year), sex == "male") %>%
-            transmute(size, slx_capture)
+            filter(fleet == "NMFS_Trawl", sex == "male") %>%
+            gmacs_carry_forward() %>%
+            transmute(year, size, slx_capture)
           nmfs_slx_f <- gmacs_get_slx(list(all_out)) %>%
-            filter(fleet == "NMFS_Trawl", year == max(year), sex == "female") %>%
-            transmute(size, slx_capture)
-
+            filter(fleet == "NMFS_Trawl", sex == "female") %>%
+            gmacs_carry_forward() %>%
+            transmute(year, size, slx_capture)
           # mature female abundance
           mfa <- gmacs_get_n_matrix(list(all_out)) %>%
             mutate(size = as.numeric(size)) %>%
-            filter(year == max(year), size >= 90) %>%
-            left_join(nmfs_slx_f, by = c("size")) %>%
+            filter(size >= 90) %>%
+            left_join(nmfs_slx_f, by = c("year", "size")) %>%
             mutate(females = females * nmfs_q * slx_capture) %>%
-            pull(females) %>% sum()
+            group_by(year) %>%
+            summarise(females = sum(females)) %>%
+            filter(year == max(year)) %>% pull(females)
           # mature male abundance
           mma <- gmacs_get_n_matrix(list(all_out)) %>%
             mutate(size = as.numeric(size)) %>%
-            filter(year == max(year), size >= 120) %>%
-            left_join(nmfs_slx_m, by = c("size")) %>%
+            filter(size >= 120) %>%
+            left_join(nmfs_slx_m, by = c("year", "size")) %>%
             mutate(males = males * nmfs_q * slx_capture) %>%
-            pull(males) %>% sum()
+            group_by(year) %>%
+            summarise(males = sum(males)) %>%
+            filter(year == max(year)) %>% pull(males)
           # legal male abundance
           lma <- gmacs_get_n_matrix(list(all_out)) %>%
             mutate(size = as.numeric(size)) %>%
-            filter(year == max(year), size >= 135) %>%
-            left_join(nmfs_slx_m, by = c("size")) %>%
+            filter(size >= 135) %>%
+            left_join(nmfs_slx_m, by = c("year", "size")) %>%
             mutate(males = males * nmfs_q * slx_capture) %>%
-            pull(males) %>% sum()
+            group_by(year) %>%
+            summarise(males = sum(males)) %>%
+            filter(year == max(year)) %>% pull(males)
           # get effective spawning biomass
           # relative mating effectiveness of males (positive for sizes 120 - 165+)
           ra <- tibble(size = all_out$size_mid_points,
-                       ra = c(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1.2, 1.4, 1.6, 1.8, 2.1, 2.4, 2.7, 3.0))
+                       ra = c(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1.2, 1.4, 1.6, 1.8, 2.1, 2.4, 2.7, 3.0, 3.0, 3.0, 3.0))
 
           all_out$n_matrix %>%
             transmute(year, size = as.numeric(size), males, females) %>%
-            left_join(nmfs_slx_m %>% rename(slx_capture_m = slx_capture), by = c("size")) %>%
-            left_join(nmfs_slx_f %>% rename(slx_capture_f = slx_capture), by = c("size")) %>%
+            left_join(nmfs_slx_m %>% rename(slx_capture_m = slx_capture), by = c("year", "size")) %>%
+            left_join(nmfs_slx_f %>% rename(slx_capture_f = slx_capture), by = c("year", "size")) %>%
             mutate(males = males * nmfs_q * slx_capture_m,
                    females = females * nmfs_q * slx_capture_f) %>%
             left_join(all_out$wt_at_size %>%
                         filter(sex == "female") %>%
                         transmute(year, size, wt) %>%
-                        # fill in projection year with year before
-                        bind_rows(
-                          all_out$wt_at_size %>%
-                            filter(sex == "female", year == max(year)) %>%
-                            transmute(year = year + 1, size, wt)
-                        ),
+                        gmacs_carry_forward(),
                       by = join_by(year, size)) %>%
             left_join(ra, by = join_by(size)) %>%
             group_by(year) %>%
@@ -179,11 +181,12 @@ gmacs_get_tac <- function(all_out = NULL, file = NULL, model_name = NULL, versio
                       mfb = sum(females[size >= 90] * wt[size >= 90]),
                       mfa = sum(females[size >= 90]), .groups = "keep") %>%
             mutate(mate_ratio = min(efma / mfa, 1),
-                   esb = mfb * mate_ratio) %>%
-            transmute(year, esb)  %>%
-            filter(year == max(year) ) %>% pull(esb) %>% .[1] * 2204.62 -> esb
+                   esb = mfb * mate_ratio) %>% ungroup %>%
+            transmute(year, esb = esb / 0.000453592) %>%
+            filter(year == max(year) ) %>% pull(esb) -> esb
 
         }
+        if(hs_pars$input %in% c("survey", "LBA")) {list2env(hs_pars, envir = environment())}
 
           avg_wt <- hs_pars$avg_wt
           # do calulated wt
@@ -221,7 +224,7 @@ gmacs_get_tac <- function(all_out = NULL, file = NULL, model_name = NULL, versio
                  tac_n_no_cap = ex_mma * mma,
                  tac_n = min(ex_mma * mma, lma_cap),
                  hs_ex_mma = tac_n / mma,
-                 tac_mil_lb = tac_n * avg_wt)
+                 tac_mil_lb = tac_n * avg_wt) -> out
 
       }
       if(stock == "BSTC") {
@@ -400,7 +403,7 @@ gmacs_get_tac <- function(all_out = NULL, file = NULL, model_name = NULL, versio
                  group_by(year) %>%
                  summarise(avg_wt = sum(biomass) / sum(abundance)) %>% pull(avg_wt),
                percent_old = pref_male$abundance[pref_male$shell == "old"] / pref_male_abund,
-               old_slx = ifelse("old_slx" %in% names(hs_pars), hs_pars$old_slx, 0.4),,
+               old_slx = ifelse("old_slx" %in% names(hs_pars), hs_pars$old_slx, 0.4),
                elma = pref_male_abund * (1 - percent_old) + old_slx * pref_male_abund * percent_old,
                elmb = elma * avg_wt) -> elm_cap
 
