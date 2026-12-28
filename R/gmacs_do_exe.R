@@ -18,8 +18,8 @@
 #'
 gmacs_do_exe <- function(gmacs.dat, model_name = NULL, wait = T, reweight = F, level = 0.001, max_iter = 100, reweight_only = F, jitter_rseed = NULL, version = NULL) {
 
-  if(is.null(version)){version = "2.20.44"}
-  if(version %in% c("2.20.34", "2.20.34a", "2.20.34b", "2.20.39", "2.20.44")){
+  if(is.null(version)){version = "3.00.01"}
+  if(version %in% c("2.20.34", "2.20.34a", "2.20.34b", "2.20.39", "2.20.44", "3.00.01")){
 
   options(warn = -1)
 
@@ -69,10 +69,10 @@ gmacs_do_exe <- function(gmacs.dat, model_name = NULL, wait = T, reweight = F, l
     if(test > 0){
       converged <- F
       # turn off reference point calculation
-      dat <- readLines("./gmacs_files_in.dat")
-      dat[35] <- "0 # Calculate reference points (0=no)"
-      writeLines(dat, "./gmacs.dat")
-      ctl_file <- dat[6] # ctl file path
+      dat <- gmacs_read_files_dat("./gmacs_files_in.dat", version = version)
+      dat$calc_ref_points <- 0
+      gmacs_write_files_dat(dat, "./gmacs.dat")
+      ctl_file <- dat$ctl_file # ctl file path
       # start a counter
       iteration <- 0
       while(iteration < max_iter && converged == F){
@@ -95,8 +95,8 @@ gmacs_do_exe <- function(gmacs.dat, model_name = NULL, wait = T, reweight = F, l
         iteration <- iteration + 1
       }
       # turn on reference point calculation, run gmacs once more
-      dat[35] <- "1 # Calculate reference points (0=no)"
-      writeLines(dat, "./gmacs.dat")
+      dat$calc_ref_points <- 1
+      gmacs_write_files_dat(dat, "./gmacs.dat")
       shell(g_call)
       setwd(wd)
       # done
