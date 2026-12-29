@@ -18,8 +18,8 @@
 #'
 gmacs_do_exe <- function(gmacs.dat, model_name = NULL, wait = T, reweight = F, level = 0.001, max_iter = 100, reweight_only = F, jitter_rseed = NULL, version = NULL) {
 
-  if(is.null(version)){version = "3.00.01"}
-  if(version %in% c("2.20.34", "2.20.34a", "2.20.34b", "2.20.39", "2.20.44", "3.00.01")){
+  if(is.null(version)){version = "3.00.03"}
+  if(version %in% c("2.20.34", "2.20.34a", "2.20.34b", "2.20.39", "2.20.44", "3.00.01", "3.00.02", "3.00.03")){
 
   options(warn = -1)
 

@@ -15,7 +15,7 @@ gmacs_read_allout <- function(file, model_name = NULL, version = NULL) {
   # ggplot theme anticipating plotting later in the workflow
   theme_set(theme_sleek())
 
-if(is.null(version)){version = "3.00.01"}
+if(is.null(version)){version = "3.00.03"}
 
 if(version == "2.01.M.10"){
   # setup ----
@@ -3820,7 +3820,7 @@ if(version %in% c("2.20.39", "2.20.44")){
     # objective function ----
     out$objective_function <- out$likelihoods_by_type %>% filter(process == "total") %>% pull(net_lik)
   }
-if(version %in% c("3.00.01", "3.00.02")){
+if(version %in% c("3.00.01", "3.00.02", "3.00.03")){
     # setup ----
     # Suppress the NA message in the coercion to double
     options(warn = -1)

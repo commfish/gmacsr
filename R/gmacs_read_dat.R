@@ -16,8 +16,8 @@ gmacs_read_dat <- function(dat_file, model_name = NULL, version = NULL, gmacs.da
   # ggplot theme anticipating plotting later in the workflow
   theme_set(theme_sleek())
 
-  if(is.null(version)){version = "3.00.01"}
-  if(version %in% c("3.00.01", "3.00.02")){
+  if(is.null(version)){version = "3.00.03"}
+  if(version %in% c("3.00.01", "3.00.02", "3.00.03")){
     # setup ----
 
     # Suppress the NA message in the coercion to double

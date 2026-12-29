@@ -23,7 +23,7 @@
 #'
 gmacs_do_jitter <- function(gmacs.dat, jitter_type = 1, jitter_use_pin = 0, sd, iter, model_name = NULL, version = NULL) {
 
-  if(is.null(version)) {version <- "3.00.01"}
+  if(is.null(version)) {version <- "3.00.03"}
 
   options(warn = -1)
   # get parent directory

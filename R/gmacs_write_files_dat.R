@@ -11,8 +11,8 @@
 #'
 gmacs_write_files_dat <- function(input, file) {
 
-  if(is.null(input$version)){input$version = "3.00.01"}
-  if(input$version %in% c("3.00.01")){
+  if(is.null(input$version)){input$version = "3.00.03"}
+  if(input$version %in% c("3.00.01", "3.00.02", "3.00.03")){
     # setup ----
 
     # create output matrix

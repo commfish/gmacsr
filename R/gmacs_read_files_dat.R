@@ -12,8 +12,8 @@
 #'
 gmacs_read_files_dat <- function(gmacs.dat, model_name = NULL, version = NULL) {
 
-if(is.null(version)){version = "3.00.01"}
-  if(version %in% c("3.00.01")){
+if(is.null(version)){version = "3.00.03"}
+  if(version %in% c("3.00.01", "3.00.02", "3.00.03")){
     # setup ----
 
     # Suppress the NA message in the coercion to double
